@@ -14,6 +14,8 @@ ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "")
 # 多 token：ACCESS_TOKENS 逗号分隔 + 兼容旧 ACCESS_TOKEN + data/tokens.json 管理页增删
 ENV_TOKENS = {t.strip() for t in (ACCESS_TOKEN + "," + os.environ.get("ACCESS_TOKENS", "")).split(",") if t.strip()}
 STREAM_DOMAIN = os.environ.get("STREAM_DOMAIN", "")
+PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").rstrip("/")
+LAN_BASE = os.environ.get("LAN_BASE", "").rstrip("/")
 DEFAULT_EPG = "http://epg.112114.xyz/pp.xml,https://live.fanmingming.com/e.xml"
 TZ = timezone(timedelta(hours=8))
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -349,6 +351,15 @@ def channels_payload():
         out.append({**ch, "now": cur, "next": nxt, "progress": progress})
     return out
 
+def share_bases(handler):
+    host = handler.headers.get("Host", "")
+    proto = handler.headers.get("X-Forwarded-Proto", "")
+    is_ip = bool(re.match(r"^(\d+\.\d+\.\d+\.\d+|localhost)(:\d+)?$", host))
+    cur = (proto or ("http" if is_ip else "https")) + "://" + host if host else ""
+    lan = LAN_BASE or (cur if is_ip else "")
+    public = PUBLIC_BASE or (cur if host and not is_ip else "")
+    return {"lan": lan, "public": public, "current": cur}
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -554,7 +565,8 @@ class Handler(BaseHTTPRequestHandler):
                            "requests": v.get("requests", 0), "last": v.get("last")}}
                       for k, v in load_stats().items() if k not in known]
             return self.send_json({"tokens": toks, "env_tokens": len(ENV_TOKENS),
-                                   "local": stats_for(""), "others": others})
+                                   "local": stats_for(""), "others": others,
+                                   "bases": share_bases(self)})
         if path == "/api/config":
             cfg = load_config()
             return self.send_json(cfg)
@@ -598,7 +610,7 @@ class Handler(BaseHTTPRequestHandler):
                     tokens.append({"name": name, "token": token,
                                    "created": datetime.now(TZ).isoformat()})
                     save_tokens(tokens)
-                    return self.send_json({"ok": True, "name": name, "token": token})
+                    return self.send_json({"ok": True, "name": name, "token": token, "bases": share_bases(self)})
                 target = str(payload.get("token", ""))
                 before = len(tokens)
                 tokens = [t for t in tokens if t["token"] != target]
@@ -646,7 +658,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         self.send_json({"error": "not found"}, 404)
 
-ADMIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+ADMIN_HTML = r"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>IPTV · 服务端</title>
 <style>body{margin:0;font-family:system-ui;background:#0b0f17;color:#e8edf5}
 .wrap{max-width:860px;margin:0 auto;padding:28px 18px}h1{font-size:26px;margin:0 0 4px}
@@ -654,9 +666,13 @@ ADMIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 border-radius:16px;padding:18px;margin-bottom:16px}label{display:block;color:#aeb9ca;margin:12px 0 6px;font-size:14px}
 textarea,input{width:100%;box-sizing:border-box;background:#121826;color:#e8edf5;border:1px solid #26314a;
 border-radius:10px;padding:11px;font-size:15px}button{background:#2f7bff;color:#fff;border:0;border-radius:10px;
-padding:11px 22px;font-size:15px;cursor:pointer;margin-right:10px}.ghost{background:#1c2538}
+padding:11px 22px;font-size:15px;cursor:pointer;margin-right:10px}.ghost{background:#1c2538;padding:8px 14px}
 .stat{display:flex;gap:26px;flex-wrap:wrap}.stat b{font-size:24px;display:block}.stat span{color:#8b96a8;font-size:13px}
-pre{white-space:pre-wrap;color:#aeb9ca;font-size:13px}</style></head><body><div class="wrap">
+pre{white-space:pre-wrap;color:#aeb9ca;font-size:13px;word-break:break-all}
+.tk{border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:12px;margin:10px 0}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row code{flex:1;word-break:break-all}
+.addr{color:#aeb9ca;font-size:13px;margin:6px 0;word-break:break-all}.addr b{color:#e8edf5}
+.ok{color:#5fd08a}.err{color:#ff7a7a}</style></head><body><div class="wrap">
 <h1>IPTV · 服务端</h1><div class="sub">电信 IPTV · EPG 节目单 · 台标</div>
 <div class="card"><div class="stat">
 <div><b id="n">-</b><span>频道数</span></div>
@@ -667,51 +683,83 @@ pre{white-space:pre-wrap;color:#aeb9ca;font-size:13px}</style></head><body><div 
 <div style="margin-top:16px"><button onclick="save()">保存并刷新</button>
 <button class="ghost" onclick="refresh()">立即刷新</button></div><pre id="msg"></pre></div>
 <div class="card"><label>访问 Token（分享给朋友，每人一个，删掉即失效）</label>
-<div id="tokens"></div>
+<div id="tokens">加载中…</div>
 <div style="display:flex;gap:10px;margin-top:12px"><input id="tkname" placeholder="备注，如朋友名字" style="flex:1">
-<button onclick="addToken()">生成 Token</button></div><pre id="tkmsg"></pre></div>
-<div class="card"><label>App 服务端地址</label><pre id="addr"></pre>
-<label>成品订阅</label><pre id="pl"></pre></div></div>
+<button id="addbtn" onclick="addToken()">生成 Token</button></div><pre id="tkmsg"></pre></div>
+<div class="card"><label>分享地址（局域网 / 外网）</label><div id="addr">加载中…</div>
+<label>成品订阅</label><div id="pl"></div></div></div>
 <script>
 const $=id=>document.getElementById(id);
-$('addr').textContent=location.origin;$('pl').textContent=location.origin+'/playlist.m3u';
-async function load(){const s=await(await fetch('/api/status')).json();
-$('n').textContent=s.channels;$('t').textContent=(s.updated_at||'-').slice(5,16).replace('T',' ');
-$('e').textContent=s.epg||'-';
-$('src').textContent=s.sources.map(x=>x.channels+' 个频道  '+x.url+(x.error?'  错误:'+x.error:'')).join('\\n');
-const c=await(await fetch('/api/config')).json();
-$('source').value=c.source||'';$('epg').value=c.epg_url||'';}
-async function save(){const body={source:$('source').value,epg_url:$('epg').value};
-await fetch('/api/config',{method:'POST',body:JSON.stringify(body)});
-$('msg').textContent='已保存，正在刷新…';setTimeout(load,3000);}
-async function refresh(){await fetch('/api/refresh',{method:'POST'});$('msg').textContent='刷新中…';setTimeout(load,3000);}
-function fmtB(n){n=n||0;if(n>=1073741824)return (n/1073741824).toFixed(2)+' GB';
-if(n>=1048576)return (n/1048576).toFixed(1)+' MB';if(n>=1024)return (n/1024).toFixed(0)+' KB';return n+' B';}
-function statLine(st){if(!st)return '';return '<div style="color:#8b96a8;font-size:13px;margin:-2px 0 10px 100px">总流量 '+
-fmtB(st.bytes)+' · 今日 '+fmtB(st.today_bytes)+' · 请求 '+st.requests+' 次 · 最近 '+
-(st.last?st.last.slice(5,16).replace('T',' '):'未使用')+'</div>';}
 const TK=new URLSearchParams(location.search).get('token')||'';
 const tq=TK?('?token='+encodeURIComponent(TK)):'';
-async function loadTokens(){try{const d=await(await fetch('/api/tokens'+tq)).json();
+let BASES={lan:'',public:'',current:location.origin};
+function esc(x){return String(x==null?'':x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');}
+function shareHtml(token){
+  const sets=[['局域网',BASES.lan],['外网',BASES.public]];
+  let h='';
+  for(const [label,base] of sets){
+    if(!base){h+='<div class="addr"><b>'+label+'</b>：未配置（服务端设 '+(label==='外网'?'PUBLIC_BASE':'LAN_BASE')+' 环境变量后显示）</div>';continue;}
+    const web=base+'/?token='+encodeURIComponent(token);
+    const pl=base+'/playlist.m3u?token='+encodeURIComponent(token);
+    h+='<div class="addr"><b>'+label+' Web</b>：'+esc(web)+' <button class="ghost" onclick="copyTk(this.dataset.v)" data-v="'+esc(web)+'">复制</button></div>';
+    h+='<div class="addr"><b>'+label+' 订阅</b>：'+esc(pl)+' <button class="ghost" onclick="copyTk(this.dataset.v)" data-v="'+esc(pl)+'">复制</button></div>';
+    h+='<div class="addr"><b>'+label+' App</b>：服务器 '+esc(base)+' <button class="ghost" onclick="copyTk(this.dataset.v)" data-v="'+esc(base)+'">复制地址</button> 口令 '+esc(token)+' <button class="ghost" onclick="copyTk(this.dataset.v)" data-v="'+esc(token)+'">复制口令</button></div>';
+  }
+  return h;
+}
+function renderAddr(){
+  const lan=BASES.lan||'未配置（设 LAN_BASE）', pub=BASES.public||'未配置（设 PUBLIC_BASE，如 https://你的域名:8888）';
+  $('addr').innerHTML='<div class="addr"><b>局域网</b>：'+esc(lan)+'</div><div class="addr"><b>外网</b>：'+esc(pub)+'</div><div class="addr">当前访问：'+esc(BASES.current||location.origin)+'</div>';
+  $('pl').innerHTML='<div class="addr"><b>局域网订阅</b>：'+esc(BASES.lan?BASES.lan+'/playlist.m3u?token=朋友的token':'未配置')+'</div><div class="addr"><b>外网订阅</b>：'+esc(BASES.public?BASES.public+'/playlist.m3u?token=朋友的token':'未配置')+'</div>';
+}
+renderAddr();
+async function load(){try{const s=await(await fetch('/api/status'+tq)).json();
+$('n').textContent=s.channels;$('t').textContent=(s.updated_at||'-').slice(5,16).replace('T',' ');
+$('e').textContent=s.epg||'-';
+$('src').textContent=(s.sources||[]).map(x=>x.channels+' 个频道  '+x.url+(x.error?'  错误:'+x.error:'')).join('\n');
+const c=await(await fetch('/api/config'+tq)).json();
+$('source').value=c.source||'';$('epg').value=c.epg_url||'';}catch(e){$('src').textContent='状态加载失败：'+e.message;}}
+async function save(){try{const body={source:$('source').value,epg_url:$('epg').value};
+const r=await fetch('/api/config'+tq,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+if(!r.ok)throw new Error('HTTP '+r.status);
+$('msg').textContent='已保存，正在刷新…';setTimeout(load,3000);}catch(e){$('msg').textContent='保存失败：'+e.message;}}
+async function refresh(){try{await fetch('/api/refresh'+tq,{method:'POST'});$('msg').textContent='刷新中…';setTimeout(load,3000);}catch(e){$('msg').textContent='刷新失败：'+e.message;}}
+function fmtB(n){n=n||0;if(n>=1073741824)return (n/1073741824).toFixed(2)+' GB';
+if(n>=1048576)return (n/1048576).toFixed(1)+' MB';if(n>=1024)return (n/1024).toFixed(0)+' KB';return n+' B';}
+function statLine(st){if(!st)return '';return '<div class="addr">总流量 '+fmtB(st.bytes)+' · 今日 '+fmtB(st.today_bytes)+' · 请求 '+st.requests+' 次 · 最近 '+(st.last?st.last.slice(5,16).replace('T',' '):'未使用')+'</div>';}
+async function loadTokens(){try{
+const r=await fetch('/api/tokens'+tq);const d=await r.json();
+if(!r.ok)throw new Error(d.error==='unauthorized'?'无权限：请在局域网打开管理页，或在地址后加 ?token=主token':'HTTP '+r.status);
+if(d.bases)BASES=d.bases;renderAddr();
 $('tokens').innerHTML=(d.tokens||[]).map(t=>
-'<div style="display:flex;gap:10px;align-items:center;margin:8px 0"><b style="min-width:90px">'+
-t.name.replace(/</g,'&lt;')+'</b><code style="flex:1;word-break:break-all">'+t.token+'</code>'+
-'<button class="ghost" onclick="copyTk(\''+t.token+'\')">复制</button>'+
-'<button class="ghost" onclick="delToken(\''+t.token+'\')">删除</button></div>').join('')
-||'<pre>暂无朋友 token，局域网免鉴权，外网用主 token</pre>';
+'<div class="tk"><div class="row"><b style="min-width:90px">'+esc(t.name)+'</b><code>'+esc(t.token)+'</code>'+
+'<button class="ghost" onclick="copyTk(this.dataset.v)" data-v="'+esc(t.token)+'">复制</button>'+
+'<button class="ghost" onclick="delToken(this.dataset.v)" data-v="'+esc(t.token)+'">删除</button></div>'+
+statLine(t.stats)+shareHtml(t.token)+'</div>').join('')
+||'<pre>暂无朋友 token，填备注点生成即可</pre>';
 let extra='局域网流量 '+fmtB(d.local&&d.local.bytes)+'（今日 '+fmtB(d.local&&d.local.today_bytes)+'）';
 (d.others||[]).forEach(o=>{extra+='\n'+o.label+' 总流量 '+fmtB(o.stats.bytes)+' · 今日 '+fmtB(o.stats.today_bytes)+' · 最近 '+(o.stats.last?o.stats.last.slice(5,16).replace('T',' '):'未使用');});
 if(d.env_tokens)extra+='\n另有 '+d.env_tokens+' 个环境变量 token（主 token，不在此删除）';
 extra+='\n注：App 直连 5140 的流不经服务端，统计不到；只统计服务端代理的流量。';
-$('tkmsg').textContent=extra;
-}catch(e){$('tokens').innerHTML='<pre>token 列表加载失败</pre>';}}
-function copyTk(t){navigator.clipboard&&navigator.clipboard.writeText(t);$('tkmsg').textContent='已复制：'+t;}
-async function addToken(){const name=$('tkname').value.trim();
-const d=await(await fetch('/api/tokens'+tq,{method:'POST',body:JSON.stringify({name})})).json();
-$('tkmsg').textContent=d.ok?('已生成 '+d.name+'：'+d.token):'生成失败';$('tkname').value='';loadTokens();}
+if(!$('tkmsg').dataset.keep)$('tkmsg').textContent=extra;
+}catch(e){$('tokens').innerHTML='<pre class="err">token 列表加载失败：'+esc(e.message)+'</pre>';}}
+async function copyTk(t){try{await navigator.clipboard.writeText(t);$('tkmsg').innerHTML='<span class="ok">已复制：'+esc(t)+'</span>';}
+catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();$('tkmsg').innerHTML='<span class="ok">已复制：'+esc(t)+'</span>';}}
+async function addToken(){const name=$('tkname').value.trim();const btn=$('addbtn');btn.disabled=true;btn.textContent='生成中…';
+try{const r=await fetch('/api/tokens'+tq,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+const d=await r.json().catch(()=>({}));
+if(!r.ok||!d.ok)throw new Error(d.error==='unauthorized'?'无权限：请在局域网打开管理页，或在地址后加 ?token=主token':(d.error||('HTTP '+r.status)));
+if(d.bases)BASES=d.bases;renderAddr();
+$('tkmsg').dataset.keep='1';
+$('tkmsg').innerHTML='<span class="ok">已生成 '+esc(d.name)+'，token：'+esc(d.token)+'</span>';
+$('tkname').value='';await loadTokens();
+}catch(e){$('tkmsg').innerHTML='<span class="err">生成失败：'+esc(e.message)+'</span>';}
+finally{btn.disabled=false;btn.textContent='生成 Token';}}
 async function delToken(t){if(!confirm('删掉后该 token 立即失效，确定？'))return;
-await fetch('/api/tokens/delete'+tq,{method:'POST',body:JSON.stringify({token:t})});
-$('tkmsg').textContent='已删除';loadTokens();}
+try{const r=await fetch('/api/tokens/delete'+tq,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t})});
+if(!r.ok)throw new Error('HTTP '+r.status);
+delete $('tkmsg').dataset.keep;$('tkmsg').textContent='已删除';loadTokens();}
+catch(e){$('tkmsg').innerHTML='<span class="err">删除失败：'+esc(e.message)+'</span>';}}
 load();loadTokens();
 </script></body></html>"""
 
