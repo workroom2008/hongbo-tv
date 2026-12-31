@@ -277,6 +277,11 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         path = u.path
+        if ACCESS_TOKEN and path != "/healthz":
+            given = qs.get("token", [""])[0] or self.headers.get("X-Access-Token", "")
+            lan = self.client_address[0].startswith(("192.168.", "10.", "172.", "127.")) and not self.headers.get("X-Forwarded-For")
+            if not lan and given != ACCESS_TOKEN:
+                return self.send_json({"error": "unauthorized"}, 401)
         if path == "/healthz":
             return self.send_json({"ok": True})
         if path == "/api/status":
