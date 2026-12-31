@@ -175,7 +175,7 @@ def is_shopping(name):
     # 购物/临时/测试 + CGTN 外语 + 慢直播（老板要求全删）
     return (any(k in name for k in SHOPPING) or any(k in name for k in USELESS)
             or name.lower() == "4k直播" or name.strip().upper().startswith("CGTN")
-            or "慢直播" in name)
+            or "慢直播" in name or "直播室" in name)
 def codec_of(name):
     # 4K/超高清频道为 HEVC(H.265)，浏览器/Electron 多数不能软解，标记给客户端提示
     if re.search(r"4K|超高清", name, re.I) or name.endswith("超"):
