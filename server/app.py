@@ -194,6 +194,8 @@ def normalize_name(name):
         return CCTV_NAMES[int(m.group(1))] + "4K"
     if re.search(r"(超高清|4K)$", n, re.I):
         return re.sub(r"(超高清|4K)$", "4K", n, flags=re.I).strip()
+    if n.endswith("超"):  # 源表 tvg-name 把超高清截成“超”
+        return n[:-1] + "4K"
     n = re.sub(r"(高清|标清|HD|1080P|720P)$", "", n, flags=re.I).strip()
     m = re.match(r"^(?:CCTV|央视)[-\s]?(\d{1,2})\+?$", n, re.I)
     if m and int(m.group(1)) in CCTV_NAMES:
@@ -308,7 +310,8 @@ def refresh():
     for url, chans, err in [(url, chans, err)]:
         sources_status.append({"url": url, "channels": len(chans), "error": err})
         for c in chans:
-            raw_name = c.get("tvg-name") or c["name"]
+            # tvg-name 会把 CCTV-4K 写成 CCTV-4、超高清截成“超”，4K 频道以显示名为准
+            raw_name = c["name"] if re.search(r"4K|超高清", c["name"], re.I) else (c.get("tvg-name") or c["name"])
             if any(j in raw_name for j in JUNK) or is_shopping(raw_name):
                 continue
             name = normalize_name(raw_name)
