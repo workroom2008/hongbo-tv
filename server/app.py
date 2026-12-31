@@ -285,6 +285,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "unauthorized"}, 401)
         if path == "/healthz":
             return self.send_json({"ok": True})
+        if path == "/proxy":
+            target = qs.get("url", [""])[0]
+            if not target.startswith(("http://", "https://")):
+                return self.send_json({"error": "bad url"}, 400)
+            try:
+                req = urllib.request.Request(target, headers={"User-Agent": "hongbo-tv"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.send_response(200)
+                    self.send_header("Content-Type", resp.headers.get("Content-Type", "video/MP2T"))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                try:
+                    self.send_json({"error": str(e)}, 502)
+                except Exception:
+                    pass
+            return
         if path == "/api/status":
             return self.send_json({"channels": len(state["channels"]), "updated_at": state["updated_at"],
                                    "refreshing": state["refreshing"], "sources": state["sources_status"],
