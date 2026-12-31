@@ -10,6 +10,7 @@ PORT = int(os.environ.get("PORT", "18082"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 REFRESH_HOURS = float(os.environ.get("REFRESH_HOURS", "6"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "")
 DEFAULT_EPG = "http://epg.112114.xyz/pp.xml,https://live.fanmingming.com/e.xml"
 TZ = timezone(timedelta(hours=8))
 os.makedirs(DATA_DIR, exist_ok=True)
