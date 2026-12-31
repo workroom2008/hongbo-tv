@@ -285,6 +285,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "unauthorized"}, 401)
         if path == "/healthz":
             return self.send_json({"ok": True})
+        if path.startswith("/stream/"):
+            cid = path[8:]
+            ch = next((c for c in state["channels"] if c["id"] == cid), None)
+            if not ch or not ch["lines"]:
+                return self.send_json({"error": "no channel"}, 404)
+            target = ch["lines"][0]
+            try:
+                req = urllib.request.Request(target, headers={"User-Agent": "hongbo-tv"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/MP2T")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                try:
+                    self.send_json({"error": str(e)}, 502)
+                except Exception:
+                    pass
+            return
         if path == "/proxy":
             target = qs.get("url", [""])[0]
             if not target.startswith(("http://", "https://")):
@@ -351,8 +377,7 @@ class Handler(BaseHTTPRequestHandler):
                 for url in ch["lines"]:
                     lines.append(f'#EXTINF:-1 tvg-id="{ch["name"]}" tvg-name="{ch["name"]}" '
                                  f'tvg-logo="{base}{ch["logo"]}{tk}" group-title="{ch["group"]}",{ch["name"]}')
-                    tk2 = ("&token=" + ACCESS_TOKEN) if tk else ""
-                    lines.append(f"{base}/proxy?url={urllib.parse.quote(url, safe='')}{tk2}")
+                    lines.append(f"{base}/stream/{ch['id']}{tk}")
             body = ("\n".join(lines) + "\n").encode()
             self.send_response(200)
             self.send_header("Content-Type", "audio/x-mpegurl; charset=utf-8")
