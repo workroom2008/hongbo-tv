@@ -340,7 +340,14 @@ class Handler(BaseHTTPRequestHandler):
                                    "refreshing": state["refreshing"], "sources": state["sources_status"],
                                    "epg": state["epg_status"]})
         if path == "/api/channels":
-            return self.send_json({"updated_at": state["updated_at"], "channels": channels_payload()})
+            payload = channels_payload()
+            host = self.headers.get("Host", "")
+            if host and not host[:1].isdigit() and not host.startswith("localhost"):
+                proto = self.headers.get("X-Forwarded-Proto", "https")
+                tk = ("?token=" + ACCESS_TOKEN) if ACCESS_TOKEN else ""
+                for ch in payload:
+                    ch["lines"] = [f"{proto}://{host}/stream/{ch['id']}{tk}"]
+            return self.send_json({"updated_at": state["updated_at"], "channels": payload})
         if path == "/api/epg":
             name = normalize_name(qs.get("channel", [""])[0])
             date = qs.get("date", [datetime.now(TZ).strftime("%Y-%m-%d")])[0]
