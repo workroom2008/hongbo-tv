@@ -175,7 +175,8 @@ def is_shopping(name):
     # 购物/临时/测试 + CGTN 外语 + 慢直播（老板要求全删）
     return (any(k in name for k in SHOPPING) or any(k in name for k in USELESS)
             or name.lower() == "4k直播" or name.strip().upper().startswith("CGTN")
-            or "慢直播" in name or "直播室" in name)
+            or "慢直播" in name or "直播室" in name
+            or any(k in name for k in ["舞比快乐","聚鲨环球精选","天元围棋","中学生"]))
 def codec_of(name):
     # 4K/超高清频道为 HEVC(H.265)，浏览器/Electron 多数不能软解，标记给客户端提示
     if re.search(r"4K|超高清", name, re.I) or name.endswith("超"):
@@ -196,7 +197,7 @@ def normalize_name(name):
     return n
 
 def group_of(name, raw_group=""):
-    if name.startswith("CCTV") or name.startswith("CGTN"):
+    if name.startswith("CCTV") or name.startswith("CGTN") or name == "央视台球":
         return "央视"
     if "卫视" in name:
         return "卫视"
@@ -218,6 +219,8 @@ def channel_sort_key(c):
         rest = name[m.end():]
         sub = 1 if m.group(2) else (2 if re.search(r"4K|8K|超高清|欧洲|美洲|亚洲", rest, re.I) else 0)
         return (group_order.get(c["group"], 5), 0, int(m.group(1)), sub, name)
+    if name == "央视台球":  # 央视组排 CCTV-17 之后
+        return (group_order.get(c["group"], 5), 0, 18, 0, name)
     if name.upper().startswith("CGTN"):
         return (group_order.get(c["group"], 5), 1, 0, 0, name)
     # 其他频道：名称中数字按数值比（自然序）
