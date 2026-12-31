@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""洪波电视回看转发服务（NAS 宿主机运行，需克隆机顶盒身份 stb0 接口）。
+"""IPTV回看转发服务（NAS 宿主机运行，需克隆机顶盒身份 stb0 接口）。
 GET /replay?channel=<电信频道名>&start=<epoch毫秒>  -> TS 流
 GET /healthz
 凭据配置 /opt/hongbo-tv/replay-config.json（600），频道映射 /opt/hongbo-tv/telecom_channels.json

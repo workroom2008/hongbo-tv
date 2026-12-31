@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""网桥抄录：机顶盒请求电信节目单时，响应经过 NAS 网桥，抄下来存进洪波电视服务端。
+"""网桥抄录：机顶盒请求电信节目单时，响应经过 NAS 网桥，抄下来存进IPTV服务端。
 只抄节目单数据（QueryPlaybillList/Context），不存账号/Cookie。需 root 运行（抓包）。"""
 import collections, json, re, socket, struct, time, urllib.request
 from datetime import datetime, timezone, timedelta

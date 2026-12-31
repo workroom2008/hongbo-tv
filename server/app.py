@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""洪波电视服务端：聚合 M3U 订阅 + EPG + 台标，给 App 提供成品 API。标准库实现。"""
+"""IPTV服务端：聚合 M3U 订阅 + EPG + 台标，给 App 提供成品 API。标准库实现。"""
 import gzip, hashlib, json, os, re, threading, time, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -510,7 +510,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
 ADMIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>洪波电视 · 服务端</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>IPTV · 服务端</title>
 <style>body{margin:0;font-family:system-ui;background:#0b0f17;color:#e8edf5}
 .wrap{max-width:860px;margin:0 auto;padding:28px 18px}h1{font-size:26px;margin:0 0 4px}
 .sub{color:#8b96a8;margin-bottom:22px}.card{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09);
@@ -520,7 +520,7 @@ border-radius:10px;padding:11px;font-size:15px}button{background:#2f7bff;color:#
 padding:11px 22px;font-size:15px;cursor:pointer;margin-right:10px}.ghost{background:#1c2538}
 .stat{display:flex;gap:26px;flex-wrap:wrap}.stat b{font-size:24px;display:block}.stat span{color:#8b96a8;font-size:13px}
 pre{white-space:pre-wrap;color:#aeb9ca;font-size:13px}</style></head><body><div class="wrap">
-<h1>洪波电视 · 服务端</h1><div class="sub">电信 IPTV · EPG 节目单 · 台标</div>
+<h1>IPTV · 服务端</h1><div class="sub">电信 IPTV · EPG 节目单 · 台标</div>
 <div class="card"><div class="stat">
 <div><b id="n">-</b><span>频道数</span></div>
 <div><b id="t">-</b><span>最后更新</span></div>
