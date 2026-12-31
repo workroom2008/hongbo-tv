@@ -209,12 +209,18 @@ def refresh():
         path = os.path.join(LOGO_DIR, ch["id"] + ".png")
         if os.path.exists(path) and os.path.getsize(path) > 500:
             return
-        try:
-            data = fetch(ch["logo_src"], timeout=10)
-            if len(data) > 500 and (data[:4] == b"\x89PNG" or data[:2] == b"\xff\xd8"):
-                open(path, "wb").write(data)
-        except Exception:
-            pass
+        short = re.sub(r"\s.*$", "", ch["name"]).replace("-", "")
+        candidates = [ch["logo_src"],
+                      f"https://www.xn--rgv465a.top/tvlogo/{urllib.parse.quote(short)}.png",
+                      f"https://live.fanmingming.com/tv/{urllib.parse.quote(ch['name'].split()[0])}.png"]
+        for url in candidates:
+            try:
+                data = fetch(url, timeout=10)
+                if len(data) > 500 and (data[:4] == b"\x89PNG" or data[:2] == b"\xff\xd8"):
+                    open(path, "wb").write(data)
+                    return
+            except Exception:
+                continue
     with ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(grab_logo, channels))
     group_order = {"央视":0,"卫视":1,"河北本地":2,"港澳台":3,"地方及其他":4}
