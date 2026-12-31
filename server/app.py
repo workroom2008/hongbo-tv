@@ -185,7 +185,16 @@ def codec_of(name):
 
 def normalize_name(name):
     n = name.strip()
-    n = re.sub(r"(高清|标清|HD|4K|1080P|720P)$", "", n, flags=re.I).strip()
+    # 4K/超高清是独立频道，不能剥后缀合并进普通台（CCTV-4K 曾被并入 CCTV-4、
+    # 北京卫视4K 并入北京卫视、超高清被截成“超”看不出是 4K）：统一显示为 4K 后缀
+    if re.match(r"^(?:CCTV|央视)[-\s]?4K(超高清)?$", n, re.I):
+        return "CCTV-4K"
+    m = re.match(r"^(?:CCTV|央视)[-\s]?(\d{1,2})(?:超高清|4K)$", n, re.I)
+    if m and int(m.group(1)) in CCTV_NAMES:
+        return CCTV_NAMES[int(m.group(1))] + "4K"
+    if re.search(r"(超高清|4K)$", n, re.I):
+        return re.sub(r"(超高清|4K)$", "4K", n, flags=re.I).strip()
+    n = re.sub(r"(高清|标清|HD|1080P|720P)$", "", n, flags=re.I).strip()
     m = re.match(r"^(?:CCTV|央视)[-\s]?(\d{1,2})\+?$", n, re.I)
     if m and int(m.group(1)) in CCTV_NAMES:
         return CCTV_NAMES[int(m.group(1))]
@@ -214,6 +223,8 @@ def channel_sort_key(c):
     # 附属频道（5+、4K/8K、欧洲/美洲等）排对应台号主频道之后；CGTN 在 CCTV 之后
     group_order = {"央视":0,"卫视":1,"河北本地":2,"港澳台":3,"地方及其他":4}
     name = c["name"]
+    if name == "CCTV-4K":  # 独立 4K 频道，央视组排 CCTV-17 之后、央视台球之前
+        return (group_order.get(c["group"], 5), 0, 17, 1, name)
     m = re.match(r"^(?:CCTV|央视)[-\s]?(\d{1,2})(\+)?", name, re.I)
     if m:
         rest = name[m.end():]
