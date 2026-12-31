@@ -172,7 +172,9 @@ JUNK = ["支持作者","公众号","微信","扫码","打赏"]
 SHOPPING = ["购物","商城","导购"]  # 老板要求删购物频道：三佳/中视/优/央广/好享/家有购物
 USELESS = ["临时","测试"]  # 临时直播2-5、4K测试1-3；慢直播/直播室/九屏是真实内容保留
 def is_shopping(name):
-    return any(k in name for k in SHOPPING) or any(k in name for k in USELESS) or name.lower() == "4k直播"
+    # 购物/临时/测试 + CGTN 外语频道（老板要求全删）
+    return (any(k in name for k in SHOPPING) or any(k in name for k in USELESS)
+            or name.lower() == "4k直播" or name.strip().upper().startswith("CGTN"))
 def codec_of(name):
     # 4K/超高清频道为 HEVC(H.265)，浏览器/Electron 多数不能软解，标记给客户端提示
     if re.search(r"4K|超高清", name, re.I) or name.endswith("超"):
