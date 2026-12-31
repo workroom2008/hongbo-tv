@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """IPTV服务端：聚合 M3U 订阅 + EPG + 台标，给 App 提供成品 API。标准库实现。"""
-import gzip, hashlib, json, os, re, secrets, threading, time, urllib.parse, urllib.request
+import collections, gzip, hashlib, json, os, re, secrets, threading, time, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -16,6 +16,20 @@ ENV_TOKENS = {t.strip() for t in (ACCESS_TOKEN + "," + os.environ.get("ACCESS_TO
 STREAM_DOMAIN = os.environ.get("STREAM_DOMAIN", "")
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").rstrip("/")
 LAN_BASE = os.environ.get("LAN_BASE", "").rstrip("/")
+VERSION = "1.1.15"
+# 管理登录：账号密码只从环境变量读（NAS compose 填），不写进代码；未设置时局域网免登录兼容旧版
+ADMIN_USER = os.environ.get("ADMIN_USER", "")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
+START_TIME = time.time()
+_sessions = {}
+_sessions_lock = threading.Lock()
+_logs = collections.deque(maxlen=200)
+_logs_lock = threading.Lock()
+def alog(msg):
+    line = datetime.now(TZ).strftime("%m-%d %H:%M:%S") + " " + str(msg)
+    with _logs_lock:
+        _logs.append(line)
+    print(line, flush=True)
 DEFAULT_EPG = "http://epg.112114.xyz/pp.xml,https://live.fanmingming.com/e.xml"
 TZ = timezone(timedelta(hours=8))
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -26,6 +40,16 @@ EPG_CACHE = os.path.join(DATA_DIR, "epg-cache.json")
 TELECOM_EPG = os.path.join(DATA_DIR, "telecom-epg.json")
 TOKENS_PATH = os.path.join(DATA_DIR, "tokens.json")
 STATS_PATH = os.path.join(DATA_DIR, "token-stats.json")
+DISABLED_PATH = os.path.join(DATA_DIR, "disabled-channels.json")
+def load_disabled():
+    try:
+        return set(json.load(open(DISABLED_PATH, encoding="utf-8")))
+    except Exception:
+        return set()
+def save_disabled(ids):
+    tmp = DISABLED_PATH + ".tmp"
+    json.dump(sorted(ids), open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+    os.replace(tmp, DISABLED_PATH)
 stats_lock = threading.Lock()
 _stats = None
 _stats_dirty = False
@@ -233,6 +257,7 @@ def parse_epg(data):
     return epg, logos
 
 def refresh():
+    alog("开始刷新频道/EPG")
     with state_lock:
         if state["refreshing"]:
             return
@@ -340,6 +365,7 @@ def refresh():
                   open(STATE_PATH, "w", encoding="utf-8"), ensure_ascii=False)
     except Exception:
         pass
+    alog(f"刷新完成：{len(channels)} 频道，EPG {len(epg)} 频道")
 
 def now_next(name):
     now = datetime.now(TZ)
@@ -361,7 +387,10 @@ def now_next(name):
 
 def channels_payload():
     out = []
+    disabled = load_disabled()
     for ch in state["channels"]:
+        if ch["id"] in disabled:
+            continue
         cur, nxt, progress = now_next(ch["name"])
         out.append({**ch, "now": cur, "next": nxt, "progress": progress})
     return out
@@ -398,15 +427,38 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(chunk)
         record_traffic(getattr(self, "_given", ""), len(chunk))
     def can_manage(self, qs):
-        # token 管理：局域网或任一有效 token
+        # 已设管理账号时必须登录；未设置时兼容旧版（局域网或任一有效 token）
+        if ADMIN_USER and ADMIN_PASS:
+            return self.session_ok()
         return self.is_lan() or valid_token(self.given_token(qs))
+    def session_ok(self):
+        m = re.search(r"iptv_admin=([^;]+)", self.headers.get("Cookie", ""))
+        if not m:
+            return False
+        with _sessions_lock:
+            exp = _sessions.get(m.group(1), 0)
+            if exp < time.time():
+                _sessions.pop(m.group(1), None)
+                return False
+        return True
+    def admin_ok(self):
+        return self.session_ok() if (ADMIN_USER and ADMIN_PASS) else True
+    def send_html(self, body, code=200, headers=None):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         path = u.path
         given = self.given_token(qs)
         self._given = given if valid_token(given) else ""
-        if auth_required() and path != "/healthz":
+        admin_path = path == "/admin" or path.startswith("/api/admin/") or path in ("/api/tokens", "/api/config")
+        if auth_required() and path != "/healthz" and not admin_path:
             if not self.is_lan() and not self._given:
                 return self.send_json({"error": "unauthorized"}, 401)
         if path == "/healthz":
@@ -414,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/stream/"):
             cid = path[8:]
             ch = next((c for c in state["channels"] if c["id"] == cid), None)
-            if not ch or not ch["lines"]:
+            if not ch or not ch["lines"] or cid in load_disabled():
                 return self.send_json({"error": "no channel"}, 404)
             target = ch["lines"][0]
             try:
@@ -486,9 +538,11 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             return
         if path == "/api/status":
+            srcs = [{**x, "url": re.sub(r"([?&][^=]*token=)[^&]*", r"\1***", x.get("url", ""), flags=re.I)}
+                    for x in state["sources_status"]]
             return self.send_json({"channels": len(state["channels"]), "updated_at": state["updated_at"],
-                                   "refreshing": state["refreshing"], "sources": state["sources_status"],
-                                   "epg": state["epg_status"]})
+                                   "refreshing": state["refreshing"], "sources": srcs,
+                                   "epg": state["epg_status"], "version": VERSION})
         if path == "/api/channels":
             payload = channels_payload()
             host = self.headers.get("Host", "")
@@ -536,7 +590,10 @@ class Handler(BaseHTTPRequestHandler):
             base = f"{proto}://{host}"
             tk = f"?token={self._given or ACCESS_TOKEN}" if (self._given or ACCESS_TOKEN) and not host[:1].isdigit() else ""
             lines = [f'#EXTM3U x-tvg-url="{base}/epg.xml{tk}"']
+            disabled = load_disabled()
             for ch in state["channels"]:
+                if ch["id"] in disabled:
+                    continue
                 for url in ch["lines"]:
                     lines.append(f'#EXTINF:-1 tvg-id="{ch["name"]}" tvg-name="{ch["name"]}" '
                                  f'tvg-logo="{base}{ch["logo"]}{tk}" group-title="{ch["group"]}",{ch["name"]}')
@@ -562,11 +619,22 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(body)
         if path == "/admin":
-            body = ADMIN_HTML.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            return self.wfile.write(body)
+            return self.send_html(ADMIN_HTML if self.admin_ok() else LOGIN_HTML)
+        if path.startswith("/api/admin/"):
+            if not self.admin_ok():
+                return self.send_json({"error": "unauthorized"}, 401)
+            if path == "/api/admin/logs":
+                with _logs_lock:
+                    return self.send_json({"logs": list(_logs)})
+            if path == "/api/admin/channels":
+                disabled = load_disabled()
+                return self.send_json({"channels": [
+                    {"id": c["id"], "name": c["name"], "group": c["group"],
+                     "codec": c.get("codec", ""), "disabled": c["id"] in disabled}
+                    for c in state["channels"]]})
+            if path == "/api/admin/overview":
+                return self.send_json(admin_overview(self))
+            return self.send_json({"error": "not found"}, 404)
         if path == "/api/tokens":
             if not self.can_manage(qs):
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -583,8 +651,9 @@ class Handler(BaseHTTPRequestHandler):
                                    "local": stats_for(""), "others": others,
                                    "bases": share_bases(self)})
         if path == "/api/config":
-            cfg = load_config()
-            return self.send_json(cfg)
+            if not self.can_manage(qs):
+                return self.send_json({"error": "unauthorized"}, 401)
+            return self.send_json(load_config())
         self.send_json({"error": "not found"}, 404)
     def serve_logo(self, cid):
         ch = next((c for c in state["channels"] if c["id"] == cid), None)
@@ -615,6 +684,57 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b"{}"
+        if u.path == "/api/admin/login":
+            try:
+                payload = json.loads(raw or b"{}")
+            except Exception:
+                return self.send_json({"error": "bad json"}, 400)
+            user = str(payload.get("user", ""))
+            pw = str(payload.get("pass", ""))
+            if not (ADMIN_USER and ADMIN_PASS):
+                return self.send_json({"ok": True, "note": "未设置管理账号"})
+            if secrets.compare_digest(user, ADMIN_USER) and secrets.compare_digest(pw, ADMIN_PASS):
+                sid = secrets.token_urlsafe(32)
+                with _sessions_lock:
+                    _sessions[sid] = time.time() + 24 * 3600
+                alog(f"管理员登录成功（{self.client_address[0]}）")
+                secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+                body = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", f"iptv_admin={sid}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax{secure}")
+                self.end_headers()
+                return self.wfile.write(body)
+            alog(f"管理员登录失败（{self.client_address[0]}）")
+            return self.send_json({"error": "账号或密码不对"}, 401)
+        if u.path == "/api/admin/logout":
+            m = re.search(r"iptv_admin=([^;]+)", self.headers.get("Cookie", ""))
+            if m:
+                with _sessions_lock:
+                    _sessions.pop(m.group(1), None)
+            body = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Set-Cookie", "iptv_admin=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax")
+            self.end_headers()
+            return self.wfile.write(body)
+        if u.path == "/api/admin/channels/toggle":
+            if not self.admin_ok():
+                return self.send_json({"error": "unauthorized"}, 401)
+            try:
+                payload = json.loads(raw or b"{}")
+            except Exception:
+                return self.send_json({"error": "bad json"}, 400)
+            cid = str(payload.get("id", ""))
+            disabled = load_disabled()
+            if payload.get("disabled"):
+                disabled.add(cid)
+            else:
+                disabled.discard(cid)
+            save_disabled(disabled)
+            ch = next((c for c in state["channels"] if c["id"] == cid), None)
+            alog(f"频道{'禁用' if payload.get('disabled') else '启用'}：{ch['name'] if ch else cid}")
+            return self.send_json({"ok": True, "disabled": sorted(disabled)})
         if u.path in ("/api/tokens", "/api/tokens/delete"):
             if not self.can_manage(qs):
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -630,11 +750,13 @@ class Handler(BaseHTTPRequestHandler):
                     tokens.append({"name": name, "token": token,
                                    "created": datetime.now(TZ).isoformat()})
                     save_tokens(tokens)
+                    alog(f"生成 token：{name}")
                     return self.send_json({"ok": True, "name": name, "token": token, "bases": share_bases(self)})
                 target = str(payload.get("token", ""))
                 before = len(tokens)
                 tokens = [t for t in tokens if t["token"] != target]
                 save_tokens(tokens)
+                alog("删除一个 token")
                 return self.send_json({"ok": True, "deleted": before - len(tokens)})
         if u.path == "/api/epg/import":
             try:
@@ -659,10 +781,13 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send_json({"error": str(e)[:120]}, 400)
         if u.path == "/api/refresh":
+            if not self.can_manage(qs):
+                return self.send_json({"error": "unauthorized"}, 401)
+            alog("手动刷新频道/EPG")
             threading.Thread(target=refresh, daemon=True).start()
             return self.send_json({"ok": True, "refreshing": True})
         if u.path == "/api/config":
-            if not self.authed(qs):
+            if not self.can_manage(qs):
                 return self.send_json({"error": "unauthorized"}, 401)
             try:
                 cfg = json.loads(raw or b"{}")
@@ -677,6 +802,78 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=refresh, daemon=True).start()
             return self.send_json({"ok": True})
         self.send_json({"error": "not found"}, 404)
+
+
+def admin_overview(handler):
+    disabled = load_disabled()
+    chans = state["channels"]
+    epg_cov = sum(1 for c in chans if state["epg"].get(c["name"]))
+    now_cov = sum(1 for c in chans if now_next(c["name"])[0])
+    try:
+        logos = sum(1 for f in os.listdir(LOGO_DIR)
+                    if os.path.getsize(os.path.join(LOGO_DIR, f)) > 500)
+    except Exception:
+        logos = 0
+    replay = {"ok": False, "channels": None}
+    try:
+        target = os.environ.get("REPLAYD", "http://192.168.1.250:18083") + "/healthz"
+        with urllib.request.urlopen(target, timeout=3) as r:
+            d = json.loads(r.read() or b"{}")
+            replay = {"ok": bool(d.get("ok", True)), "channels": d.get("channels")}
+    except Exception as e:
+        replay = {"ok": False, "error": str(e)[:80]}
+    save_stats()
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    days7 = [(datetime.now(TZ) - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+    per_day = {d: 0 for d in days7}
+    total = today_b = 0
+    for v in load_stats().values():
+        total += v.get("bytes", 0)
+        today_b += v.get("days", {}).get(today, 0)
+        for d in days7:
+            per_day[d] += v.get("days", {}).get(d, 0)
+    cfg = load_config()
+    def mask(url):
+        return re.sub(r"([?&][^=]*token=)[^&]*", r"\1***", url or "", flags=re.I)
+    up = int(time.time() - START_TIME)
+    return {
+        "version": VERSION, "uptime_sec": up,
+        "uptime": f"{up//86400}天{up%86400//3600}小时{up%3600//60}分",
+        "channels": len(chans), "disabled": len(disabled),
+        "groups": dict(collections.Counter(c["group"] for c in chans)),
+        "epg_channels": len(state["epg"]), "epg_coverage": epg_cov,
+        "now_coverage": now_cov, "logos": logos,
+        "updated_at": state["updated_at"], "refreshing": state["refreshing"],
+        "epg_status": state["epg_status"], "replay": replay,
+        "traffic": {"total_bytes": total, "today_bytes": today_b,
+                    "local": stats_for(""), "days7": [{"date": d, "bytes": per_day[d]} for d in days7]},
+        "config": {"source": mask(cfg.get("source", "")), "epg_url": cfg.get("epg_url", ""),
+                   "refresh_hours": REFRESH_HOURS, "stream_domain": STREAM_DOMAIN,
+                   "public_base": PUBLIC_BASE, "lan_base": LAN_BASE,
+                   "admin_login": bool(ADMIN_USER and ADMIN_PASS),
+                   "env_tokens": len(ENV_TOKENS), "friend_tokens": len(load_tokens())},
+        "bases": share_bases(handler)}
+
+LOGIN_HTML = r"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>IPTV · 管理登录</title>
+<style>body{margin:0;font-family:system-ui;background:#0b0f17;color:#e8edf5;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.card{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:28px;width:min(360px,90vw)}
+h1{font-size:22px;margin:0 0 18px}label{display:block;color:#aeb9ca;margin:12px 0 6px;font-size:14px}
+input{width:100%;box-sizing:border-box;background:#121826;color:#e8edf5;border:1px solid #26314a;border-radius:10px;padding:11px;font-size:15px}
+button{width:100%;background:#2f7bff;color:#fff;border:0;border-radius:10px;padding:12px;font-size:15px;cursor:pointer;margin-top:18px}
+.err{color:#ff7a7a;min-height:20px;font-size:14px;margin-top:10px}</style></head><body>
+<div class="card"><h1>IPTV · 管理登录</h1>
+<label>账号</label><input id="u" autocomplete="username">
+<label>密码</label><input id="p" type="password" autocomplete="current-password">
+<button onclick="login()">登录</button><div class="err" id="e"></div></div>
+<script>
+async function login(){const e=document.getElementById('e');e.textContent='';
+try{const r=await fetch('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({user:document.getElementById('u').value.trim(),pass:document.getElementById('p').value})});
+if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.error||('HTTP '+r.status));}
+location.reload();}catch(err){e.textContent='登录失败：'+err.message;}}
+document.addEventListener('keydown',ev=>{if(ev.key==='Enter')login();});
+</script></body></html>"""
 
 ADMIN_HTML = r"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>IPTV · 服务端</title>
@@ -693,13 +890,28 @@ pre{white-space:pre-wrap;color:#aeb9ca;font-size:13px;word-break:break-all}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row code{flex:1;word-break:break-all}
 .addr{color:#aeb9ca;font-size:13px;margin:6px 0;word-break:break-all}.addr b{color:#e8edf5}
 .ok{color:#5fd08a}.err{color:#ff7a7a}</style></head><body><div class="wrap">
-<h1>IPTV · 服务端</h1><div class="sub">电信 IPTV · EPG 节目单 · 台标</div>
+<div style="display:flex;justify-content:space-between;align-items:start"><div>
+<h1>IPTV · 服务端</h1><div class="sub">电信 IPTV · EPG 节目单 · 台标 · <span id="ver"></span></div></div>
+<button class="ghost" onclick="logout()">退出登录</button></div>
 <div class="card"><div class="stat">
 <div><b id="n">-</b><span>频道数</span></div>
 <div><b id="t">-</b><span>最后更新</span></div>
 <div><b id="e">-</b><span>EPG</span></div></div><pre id="src"></pre></div>
-<div class="card"><label>电信 IPTV 订阅地址</label><input id="source" placeholder="https://…/playlist.m3u?r2h-token=…">
-<label>EPG 节目单地址（XMLTV）</label><input id="epg">
+<div class="card"><label>系统状态</label><div class="stat" id="ovstat">加载中…</div>
+<pre id="ovdetail"></pre></div>
+<div class="card"><label>流量总览（服务端代理流量）</label><div class="stat" id="tfstat"></div>
+<div id="chart" style="display:flex;align-items:flex-end;gap:8px;height:120px;margin-top:14px"></div>
+<div style="display:flex;gap:8px" id="chartx"></div></div>
+<div class="card"><label>频道管理（禁用后四端不显示）</label>
+<input id="chq" placeholder="搜索频道…" oninput="renderChans()">
+<div id="chlist" style="max-height:360px;overflow:auto;margin-top:10px">加载中…</div></div>
+<div class="card"><label>我们的节目单地址（对外输出这个）</label><div id="ownepg">加载中…</div>
+<div class="addr">节目单由我们自己的服务端生成：外部双源 + 电信机顶盒抄录合并后输出，别人填上面地址即可。</div>
+<details style="margin-top:10px"><summary style="cursor:pointer;color:#aeb9ca">高级设置（数据源）</summary>
+<label>电信 IPTV 订阅源地址（含口令，仅登录后可见）</label><input id="source" type="password" placeholder="https://…/playlist.m3u?r2h-token=…">
+<label>外部 EPG 数据源（只是数据源，对外输出是上面我们自己的节目单）</label><input id="epg">
+<div class="addr">外部双源与电信抄录合并去重，电信原版优先；改这里只影响数据来源，不影响对外节目单地址。</div>
+</details>
 <div style="margin-top:16px"><button onclick="save()">保存并刷新</button>
 <button class="ghost" onclick="refresh()">立即刷新</button></div><pre id="msg"></pre></div>
 <div class="card"><label>访问 Token（分享给朋友，每人一个，删掉即失效）</label>
@@ -707,7 +919,10 @@ pre{white-space:pre-wrap;color:#aeb9ca;font-size:13px;word-break:break-all}
 <div style="display:flex;gap:10px;margin-top:12px"><input id="tkname" placeholder="备注，如朋友名字" style="flex:1">
 <button id="addbtn" onclick="addToken()">生成 Token</button></div><pre id="tkmsg"></pre></div>
 <div class="card"><label>分享地址（局域网 / 外网）</label><div id="addr">加载中…</div>
-<label>成品订阅</label><div id="pl"></div></div></div>
+<label>成品订阅</label><div id="pl"></div></div>
+<div class="card"><label>配置（脱敏）</label><pre id="cfgview">加载中…</pre></div>
+<div class="card"><label>日志（最近 200 行）</label>
+<button class="ghost" onclick="loadLogs()">刷新日志</button><pre id="logs">加载中…</pre></div></div>
 <script>
 const $=id=>document.getElementById(id);
 const TK=new URLSearchParams(location.search).get('token')||'';
@@ -730,9 +945,16 @@ function shareHtml(token){
 function renderAddr(){
   const lan=BASES.lan||'未配置（设 LAN_BASE）', pub=BASES.public||'未配置（设 PUBLIC_BASE，如 https://你的域名:8888）';
   $('addr').innerHTML='<div class="addr"><b>局域网</b>：'+esc(lan)+'</div><div class="addr"><b>外网</b>：'+esc(pub)+'</div><div class="addr">当前访问：'+esc(BASES.current||location.origin)+'</div>';
+  renderOwnEpg();
   $('pl').innerHTML='<div class="addr"><b>局域网订阅</b>：'+esc(BASES.lan?BASES.lan+'/playlist.m3u?token=朋友的token':'未配置')+'</div><div class="addr"><b>外网订阅</b>：'+esc(BASES.public?BASES.public+'/playlist.m3u?token=朋友的token':'未配置')+'</div>';
 }
 renderAddr();
+function renderOwnEpg(){const el=$('ownepg');if(!el)return;
+const lan=BASES.lan?BASES.lan+'/epg.xml':'未配置 LAN_BASE';
+const pub=BASES.public?BASES.public+'/epg.xml?token=朋友的token':'未配置 PUBLIC_BASE';
+el.innerHTML='<div class="addr"><b>局域网</b>：'+esc(lan)+(BASES.lan?' <button class="ghost" onclick="copyTk(this.dataset.v)" data-v="'+esc(lan)+'">复制</button>':'')+'</div>'
++'<div class="addr"><b>外网</b>：'+esc(pub)+(BASES.public?' <button class="ghost" onclick="copyTk(this.dataset.v)" data-v="'+esc(BASES.public+'/epg.xml')+'">复制</button>':'')+'</div>';}
+renderOwnEpg();
 async function load(){try{const s=await(await fetch('/api/status'+tq)).json();
 $('n').textContent=s.channels;$('t').textContent=(s.updated_at||'-').slice(5,16).replace('T',' ');
 $('e').textContent=s.epg||'-';
@@ -780,7 +1002,41 @@ try{const r=await fetch('/api/tokens/delete'+tq,{method:'POST',headers:{'Content
 if(!r.ok)throw new Error('HTTP '+r.status);
 delete $('tkmsg').dataset.keep;$('tkmsg').textContent='已删除';loadTokens();}
 catch(e){$('tkmsg').innerHTML='<span class="err">删除失败：'+esc(e.message)+'</span>';}}
-load();loadTokens();
+let ALLCH=[];
+async function logout(){await fetch('/api/admin/logout',{method:'POST'});location.reload();}
+async function loadOverview(){try{const d=await(await fetch('/api/admin/overview')).json();
+$('ver').textContent='v'+d.version+' · 运行 '+d.uptime;
+const cell=(v,l)=>'<div><b>'+v+'</b><span>'+l+'</span></div>';
+$('ovstat').innerHTML=cell(d.channels,'频道（禁用 '+d.disabled+'）')+cell(d.epg_coverage+'/'+d.channels,'EPG覆盖')
++cell(d.now_coverage,'正在播有节目')+cell(d.logos,'本地台标')
++cell(d.replay.ok?('正常 '+(d.replay.channels||'')):'异常','回看服务');
+$('ovdetail').textContent='分组：'+Object.entries(d.groups).map(([k,v])=>k+' '+v).join(' · ')
++'\n最后更新：'+(d.updated_at||'-')+(d.refreshing?'（刷新中）':'')+'\nEPG：'+d.epg_status
++(d.replay.error?'\n回看错误：'+d.replay.error:'');
+$('tfstat').innerHTML=cell(fmtB(d.traffic.today_bytes),'今日流量')+cell(fmtB(d.traffic.total_bytes),'总流量')
++cell(fmtB(d.traffic.local.today_bytes),'局域网今日')+cell(fmtB(d.traffic.local.bytes),'局域网总计');
+const days=d.traffic.days7,mx=Math.max(1,...days.map(x=>x.bytes));
+$('chart').innerHTML=days.map(x=>'<div title="'+x.date+' '+fmtB(x.bytes)+'" style="flex:1;background:#2f7bff;border-radius:6px 6px 0 0;height:'
++Math.max(2,Math.round(x.bytes/mx*110))+'px"></div>').join('');
+$('chartx').innerHTML=days.map(x=>'<div style="flex:1;text-align:center;color:#8b96a8;font-size:12px">'
++x.date.slice(5)+'<br>'+fmtB(x.bytes)+'</div>').join('');
+$('cfgview').textContent=JSON.stringify(d.config,null,2);
+}catch(e){$('ovstat').textContent='状态加载失败：'+e.message;}}
+async function loadChans(){try{const d=await(await fetch('/api/admin/channels')).json();
+ALLCH=d.channels||[];renderChans();}catch(e){$('chlist').textContent='频道加载失败：'+e.message;}}
+function renderChans(){const q=($('chq').value||'').trim();
+const list=ALLCH.filter(c=>!q||c.name.includes(q)||c.group.includes(q));
+$('chlist').innerHTML=list.map(c=>'<div class="row" style="padding:7px 0;border-bottom:1px solid rgba(255,255,255,.06)">'
++'<span style="flex:1;'+(c.disabled?'color:#8b96a8;text-decoration:line-through':'')+'">'+esc(c.name)
++' <small style="color:#8b96a8">'+esc(c.group)+(c.codec==='hevc'?' · 4K HEVC':'')+'</small></span>'
++'<button class="ghost" onclick="toggleChan(this.dataset.id,'+(!c.disabled)+')" data-id="'+esc(c.id)+'">'
++(c.disabled?'启用':'禁用')+'</button></div>').join('')||'<pre>无匹配频道</pre>';}
+async function toggleChan(id,disabled){await fetch('/api/admin/channels/toggle',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify({id,disabled})});
+const c=ALLCH.find(x=>x.id===id);if(c)c.disabled=disabled;renderChans();loadOverview();}
+async function loadLogs(){try{const d=await(await fetch('/api/admin/logs')).json();
+$('logs').textContent=(d.logs||[]).join('\n')||'暂无日志';}catch(e){$('logs').textContent='日志加载失败';}}
+load();loadTokens();loadOverview();loadChans();loadLogs();
 </script></body></html>"""
 
 def scheduler():

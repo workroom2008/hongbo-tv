@@ -11,3 +11,6 @@ services:
       # 电信 IPTV 订阅地址，填自己的；EPG 默认 51zmt
       IPTV_SOURCE: ""
       REFRESH_HOURS: "6"
+      # 管理页登录账号密码（自己填，勿提交真实值到仓库）
+      ADMIN_USER: ""
+      ADMIN_PASS: ""
