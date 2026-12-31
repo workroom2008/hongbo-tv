@@ -16,6 +16,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
 LOGO_DIR = os.path.join(DATA_DIR, "logos")
+EPG_CACHE = os.path.join(DATA_DIR, "epg-cache.json")
 os.makedirs(LOGO_DIR, exist_ok=True)
 
 state_lock = threading.Lock()
@@ -171,7 +172,20 @@ def refresh():
                 epg_logos.update({k: v for k, v in l2.items() if k not in epg_logos})
             except Exception as e:
                 errors.append(str(e)[:80])
-        epg_status = f"ok {len(epg)} channels" + (f" errors:{errors}" if errors else "")
+        if epg:
+            try:
+                json.dump(epg, open(EPG_CACHE, "w", encoding="utf-8"), ensure_ascii=False)
+            except Exception:
+                pass
+            epg_status = f"ok {len(epg)} channels (cached local)"
+        elif os.path.exists(EPG_CACHE):
+            try:
+                epg = json.load(open(EPG_CACHE, encoding="utf-8"))
+                epg_status = f"external failed, using local cache {len(epg)} channels"
+            except Exception:
+                epg_status = f"error {errors}"
+        else:
+            epg_status = f"error {errors}"
     channels = [merged[n] for n in order]
     for ch in channels:
         if not ch["logo"] and ch["name"] in epg_logos:
