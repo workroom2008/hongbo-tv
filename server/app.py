@@ -176,6 +176,9 @@ def refresh():
     for ch in channels:
         if not ch["logo"] and ch["name"] in epg_logos:
             ch["logo"] = epg_logos[ch["name"]]
+        if not ch["logo"]:
+            short = re.sub(r"\s.*$", "", ch["name"]).replace("-", "")
+            ch["logo"] = f"https://live.fanmingming.com/tv/{urllib.parse.quote(short)}.png"
     group_order = {"央视":0,"卫视":1,"河北本地":2,"港澳台":3,"地方及其他":4}
     channels.sort(key=lambda c: (group_order.get(c["group"], 5), c["name"]))
     with state_lock:
