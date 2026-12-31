@@ -11,6 +11,7 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 REFRESH_HOURS = float(os.environ.get("REFRESH_HOURS", "6"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "")
+STREAM_DOMAIN = os.environ.get("STREAM_DOMAIN", "")
 DEFAULT_EPG = "http://epg.112114.xyz/pp.xml,https://live.fanmingming.com/e.xml"
 TZ = timezone(timedelta(hours=8))
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -346,6 +347,12 @@ class Handler(BaseHTTPRequestHandler):
                 proto = self.headers.get("X-Forwarded-Proto", "https")
                 tk = ("?token=" + ACCESS_TOKEN) if ACCESS_TOKEN else ""
                 for ch in payload:
+                    if STREAM_DOMAIN:
+                        direct = []
+                        for u in ch["lines"]:
+                            pu = urllib.parse.urlparse(u)
+                            direct.append(f"https://{STREAM_DOMAIN}{pu.path}?{pu.query}")
+                        ch["lines_direct"] = direct
                     ch["lines"] = [f"{proto}://{host}/stream/{ch['id']}{tk}"]
             return self.send_json({"updated_at": state["updated_at"], "channels": payload})
         if path == "/api/epg":
