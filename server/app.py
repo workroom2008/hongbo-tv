@@ -205,6 +205,23 @@ def group_of(name, raw_group=""):
         return "地方及其他" if raw_group in ("其他频道", "其它频道", "其他") else raw_group
     return "地方及其他"
 
+def channel_sort_key(c):
+    # 组内自然序：CCTV 按台号 1..17（字典序会把 10-17 排到 2 前面）；
+    # 附属频道（5+、4K/8K、欧洲/美洲等）排对应台号主频道之后；CGTN 在 CCTV 之后
+    group_order = {"央视":0,"卫视":1,"河北本地":2,"港澳台":3,"地方及其他":4}
+    name = c["name"]
+    m = re.match(r"^(?:CCTV|央视)[-\s]?(\d{1,2})(\+)?", name, re.I)
+    if m:
+        rest = name[m.end():]
+        sub = 1 if m.group(2) else (2 if re.search(r"4K|8K|超高清|欧洲|美洲|亚洲", rest, re.I) else 0)
+        return (group_order.get(c["group"], 5), 0, int(m.group(1)), sub, name)
+    if name.upper().startswith("CGTN"):
+        return (group_order.get(c["group"], 5), 1, 0, 0, name)
+    # 其他频道：名称中数字按数值比（自然序）
+    natural = tuple((0, int(t)) if t.isdigit() else (1, t)
+                    for t in re.split(r"(\d+)", name))
+    return (group_order.get(c["group"], 5), 2, natural, 0, name)
+
 def parse_m3u(text):
     channels, cur = [], {}
     for line in text.splitlines():
@@ -354,8 +371,7 @@ def refresh():
                 continue
     with ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(grab_logo, channels))
-    group_order = {"央视":0,"卫视":1,"河北本地":2,"港澳台":3,"地方及其他":4}
-    channels.sort(key=lambda c: (group_order.get(c["group"], 5), c["name"]))
+    channels.sort(key=channel_sort_key)
     with state_lock:
         state.update({"channels": channels, "epg": epg, "sources_status": sources_status,
                       "epg_status": epg_status, "updated_at": datetime.now(TZ).isoformat(),
