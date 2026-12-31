@@ -318,11 +318,15 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(body)
         if path == "/playlist.m3u":
-            lines = ["#EXTM3U"]
+            host = self.headers.get("Host", "127.0.0.1")
+            proto = self.headers.get("X-Forwarded-Proto", "https" if not host[:1].isdigit() else "http")
+            base = f"{proto}://{host}"
+            tk = f"?token={ACCESS_TOKEN}" if ACCESS_TOKEN and not host[:1].isdigit() else ""
+            lines = [f'#EXTM3U x-tvg-url="{base}/epg.xml{tk}"']
             for ch in state["channels"]:
                 for url in ch["lines"]:
                     lines.append(f'#EXTINF:-1 tvg-id="{ch["name"]}" tvg-name="{ch["name"]}" '
-                                 f'tvg-logo="{ch["logo"]}" group-title="{ch["group"]}",{ch["name"]}')
+                                 f'tvg-logo="{base}{ch["logo"]}{tk}" group-title="{ch["group"]}",{ch["name"]}')
                     lines.append(url)
             body = ("\n".join(lines) + "\n").encode()
             self.send_response(200)
