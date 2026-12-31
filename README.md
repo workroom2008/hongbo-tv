@@ -14,7 +14,7 @@
 
 ## App
 
-规格见 [docs/开发文档.md](docs/开发文档.md)：安卓 6.0（API 23）兼容、armeabi-v7a、ExoPlayer + FFmpeg 音频兜底（MP2）、遥控器/触摸/平板三套界面、台标、EPG、回看、收藏、搜索、多线路自动切。
+规格见 [docs/spec.md](docs/开发文档.md)：安卓 6.0（API 23）兼容、armeabi-v7a、ExoPlayer + FFmpeg 音频兜底（MP2）、遥控器/触摸/平板三套界面、台标、EPG、回看、收藏、搜索、多线路自动切。
 
 ## 规矩
 

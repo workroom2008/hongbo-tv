@@ -1,0 +1,13 @@
+services:
+  hongbo-tv-server:
+    image: ghcr.io/workroom2008/hongbo-tv-server:latest
+    container_name: hongbo-tv-server
+    restart: unless-stopped
+    ports:
+      - "18082:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      # 电信 IPTV 订阅地址，填自己的；EPG 默认 51zmt
+      IPTV_SOURCE: ""
+      REFRESH_HOURS: "6"
