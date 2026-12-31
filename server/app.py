@@ -351,7 +351,8 @@ class Handler(BaseHTTPRequestHandler):
                 for url in ch["lines"]:
                     lines.append(f'#EXTINF:-1 tvg-id="{ch["name"]}" tvg-name="{ch["name"]}" '
                                  f'tvg-logo="{base}{ch["logo"]}{tk}" group-title="{ch["group"]}",{ch["name"]}')
-                    lines.append(url)
+                    tk2 = ("&token=" + ACCESS_TOKEN) if tk else ""
+                    lines.append(f"{base}/proxy?url={urllib.parse.quote(url, safe='')}{tk2}")
             body = ("\n".join(lines) + "\n").encode()
             self.send_response(200)
             self.send_header("Content-Type", "audio/x-mpegurl; charset=utf-8")
