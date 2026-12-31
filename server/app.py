@@ -283,6 +283,27 @@ class Handler(BaseHTTPRequestHandler):
             date = qs.get("date", [datetime.now(TZ).strftime("%Y-%m-%d")])[0]
             progs = [p for p in state["epg"].get(name, []) if p["start"][:10] == date]
             return self.send_json({"channel": name, "date": date, "programs": progs})
+        if path == "/epg.xml":
+            import xml.sax.saxutils as xu
+            parts = ['<?xml version="1.0" encoding="UTF-8"?>', "<tv>"]
+            for ch in state["channels"]:
+                parts.append(f'<channel id="{xu.escape(ch["name"])}">'
+                             f'<display-name>{xu.escape(ch["name"])}</display-name></channel>')
+            for ch in state["channels"]:
+                for p in state["epg"].get(ch["name"], []):
+                    start = datetime.fromisoformat(p["start"]).strftime("%Y%m%d%H%M%S %z")
+                    stop = (datetime.fromisoformat(p["stop"]).strftime("%Y%m%d%H%M%S %z")
+                            if p["stop"] else start)
+                    parts.append(f'<programme start="{start}" stop="{stop}" '
+                                 f'channel="{xu.escape(ch["name"])}">'
+                                 f'<title>{xu.escape(p["title"])}</title></programme>')
+            parts.append("</tv>")
+            body = "\n".join(parts).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            return self.wfile.write(body)
         if path == "/playlist.m3u":
             lines = ["#EXTM3U"]
             for ch in state["channels"]:
