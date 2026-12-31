@@ -1,6 +1,7 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY app.py .
+COPY app.py player.html ./
+COPY static ./static
 RUN useradd -m app && mkdir -p /data && chown app /data
 USER app
 ENV PORT=8080 DATA_DIR=/data

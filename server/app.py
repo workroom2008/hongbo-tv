@@ -279,7 +279,8 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path
         if ACCESS_TOKEN and path != "/healthz":
             given = qs.get("token", [""])[0] or self.headers.get("X-Access-Token", "")
-            lan = self.client_address[0].startswith(("192.168.", "10.", "172.", "127.")) and not self.headers.get("X-Forwarded-For")
+            host = self.headers.get("Host", "")
+            lan = self.client_address[0].startswith(("192.168.", "10.", "172.", "127.")) and not self.headers.get("X-Forwarded-For") and (host[:1].isdigit() or host.startswith("localhost"))
             if not lan and given != ACCESS_TOKEN:
                 return self.send_json({"error": "unauthorized"}, 401)
         if path == "/healthz":
@@ -330,7 +331,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(body)
         if path.startswith("/logo/"):
             return self.serve_logo(path[6:])
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/player"):
+            body = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "player.html"), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            return self.wfile.write(body)
+        if path == "/static/mpegts.min.js":
+            body = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "mpegts.min.js"), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            return self.wfile.write(body)
+        if path == "/admin":
             body = ADMIN_HTML.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
