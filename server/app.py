@@ -176,9 +176,21 @@ def refresh():
     for ch in channels:
         if not ch["logo"] and ch["name"] in epg_logos:
             ch["logo"] = epg_logos[ch["name"]]
-        if not ch["logo"]:
-            short = re.sub(r"\s.*$", "", ch["name"]).replace("-", "")
-            ch["logo"] = f"https://live.fanmingming.com/tv/{urllib.parse.quote(short)}.png"
+        short = re.sub(r"\s.*$", "", ch["name"]).replace("-", "")
+        ch["logo_src"] = ch["logo"] or f"https://live.fanmingming.com/tv/{urllib.parse.quote(short)}.png"
+        ch["logo"] = f"/logo/{ch['id']}"
+    def grab_logo(ch):
+        path = os.path.join(LOGO_DIR, ch["id"] + ".png")
+        if os.path.exists(path) and os.path.getsize(path) > 500:
+            return
+        try:
+            data = fetch(ch["logo_src"], timeout=10)
+            if len(data) > 500 and (data[:4] == b"\x89PNG" or data[:2] == b"\xff\xd8"):
+                open(path, "wb").write(data)
+        except Exception:
+            pass
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(grab_logo, channels))
     group_order = {"央视":0,"卫视":1,"河北本地":2,"港澳台":3,"地方及其他":4}
     channels.sort(key=lambda c: (group_order.get(c["group"], 5), c["name"]))
     with state_lock:
@@ -271,14 +283,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
     def serve_logo(self, cid):
         ch = next((c for c in state["channels"] if c["id"] == cid), None)
-        if not ch or not ch["logo"]:
+        if not ch:
             return self.send_json({"error": "no logo"}, 404)
-        cache = os.path.join(LOGO_DIR, cid)
+        cache = os.path.join(LOGO_DIR, cid + ".png")
         if not os.path.exists(cache):
             try:
-                open(cache, "wb").write(fetch(ch["logo"], timeout=10))
+                data = fetch(ch.get("logo_src", ""), timeout=10)
+                if len(data) <= 500:
+                    return self.send_json({"error": "no logo"}, 404)
+                open(cache, "wb").write(data)
             except Exception:
-                return self.send_json({"error": "logo fetch failed"}, 502)
+                return self.send_json({"error": "no logo"}, 404)
         body = open(cache, "rb").read()
         self.send_response(200)
         self.send_header("Content-Type", "image/png")
