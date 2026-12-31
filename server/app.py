@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """IPTV服务端：聚合 M3U 订阅 + EPG + 台标，给 App 提供成品 API。标准库实现。"""
-import gzip, hashlib, json, os, re, threading, time, urllib.parse, urllib.request
+import gzip, hashlib, json, os, re, secrets, threading, time, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -11,6 +11,8 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 REFRESH_HOURS = float(os.environ.get("REFRESH_HOURS", "6"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 ACCESS_TOKEN = os.environ.get("ACCESS_TOKEN", "")
+# 多 token：ACCESS_TOKENS 逗号分隔 + 兼容旧 ACCESS_TOKEN + data/tokens.json 管理页增删
+ENV_TOKENS = {t.strip() for t in (ACCESS_TOKEN + "," + os.environ.get("ACCESS_TOKENS", "")).split(",") if t.strip()}
 STREAM_DOMAIN = os.environ.get("STREAM_DOMAIN", "")
 DEFAULT_EPG = "http://epg.112114.xyz/pp.xml,https://live.fanmingming.com/e.xml"
 TZ = timezone(timedelta(hours=8))
@@ -20,6 +22,91 @@ STATE_PATH = os.path.join(DATA_DIR, "state.json")
 LOGO_DIR = os.path.join(DATA_DIR, "logos")
 EPG_CACHE = os.path.join(DATA_DIR, "epg-cache.json")
 TELECOM_EPG = os.path.join(DATA_DIR, "telecom-epg.json")
+TOKENS_PATH = os.path.join(DATA_DIR, "tokens.json")
+STATS_PATH = os.path.join(DATA_DIR, "token-stats.json")
+stats_lock = threading.Lock()
+_stats = None
+_stats_dirty = False
+
+def load_stats():
+    global _stats
+    if _stats is None:
+        try:
+            _stats = json.load(open(STATS_PATH, encoding="utf-8"))
+        except Exception:
+            _stats = {}
+    return _stats
+
+def save_stats():
+    global _stats_dirty
+    with stats_lock:
+        if not _stats_dirty:
+            return
+        tmp = STATS_PATH + ".tmp"
+        json.dump(_stats, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        os.replace(tmp, STATS_PATH)
+        _stats_dirty = False
+
+def stats_key(token):
+    # 统计文件不存 token 全文，只存哈希
+    return hashlib.sha256(token.encode()).hexdigest()[:16] if token else "local"
+
+def stats_label(token):
+    if not token:
+        return "局域网"
+    for t in load_tokens():
+        if t["token"] == token:
+            return t.get("name", "朋友")
+    return "主/环境 token"
+
+def record_traffic(token, nbytes, new_request=False):
+    global _stats_dirty
+    if nbytes <= 0 and not new_request:
+        return
+    key = stats_key(token)
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    with stats_lock:
+        st = load_stats().setdefault(key, {"label": stats_label(token), "bytes": 0,
+                                            "requests": 0, "last": None, "days": {}})
+        st["label"] = stats_label(token)
+        st["bytes"] += nbytes
+        st["days"][today] = st["days"].get(today, 0) + nbytes
+        # 只留最近 31 天
+        for d in sorted(st["days"])[:-31]:
+            del st["days"][d]
+        if new_request:
+            st["requests"] += 1
+        st["last"] = datetime.now(TZ).isoformat()
+        _stats_dirty = True
+
+def stats_for(token):
+    st = load_stats().get(stats_key(token), {})
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    return {"bytes": st.get("bytes", 0), "today_bytes": st.get("days", {}).get(today, 0),
+            "requests": st.get("requests", 0), "last": st.get("last")}
+tokens_lock = threading.Lock()
+
+def load_tokens():
+    try:
+        data = json.load(open(TOKENS_PATH, encoding="utf-8"))
+        return [t for t in data if isinstance(t, dict) and t.get("token")]
+    except Exception:
+        return []
+
+def save_tokens(tokens):
+    tmp = TOKENS_PATH + ".tmp"
+    json.dump(tokens, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    os.replace(tmp, TOKENS_PATH)
+
+def valid_token(given):
+    if not given:
+        return False
+    if given in ENV_TOKENS:
+        return True
+    return any(secrets.compare_digest(given, t["token"]) for t in load_tokens())
+
+def auth_required():
+    return bool(ENV_TOKENS or load_tokens())
 os.makedirs(LOGO_DIR, exist_ok=True)
 
 state_lock = threading.Lock()
@@ -274,15 +361,27 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def authed(self, qs):
         return not ADMIN_TOKEN or qs.get("token", [""])[0] == ADMIN_TOKEN
+    def is_lan(self):
+        host = self.headers.get("Host", "")
+        return (self.client_address[0].startswith(("192.168.", "10.", "172.", "127."))
+                and not self.headers.get("X-Forwarded-For")
+                and (host[:1].isdigit() or host.startswith("localhost")))
+    def given_token(self, qs):
+        return qs.get("token", [""])[0] or self.headers.get("X-Access-Token", "")
+    def write_counted(self, chunk):
+        self.wfile.write(chunk)
+        record_traffic(getattr(self, "_given", ""), len(chunk))
+    def can_manage(self, qs):
+        # token 管理：局域网或任一有效 token
+        return self.is_lan() or valid_token(self.given_token(qs))
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         path = u.path
-        if ACCESS_TOKEN and path != "/healthz":
-            given = qs.get("token", [""])[0] or self.headers.get("X-Access-Token", "")
-            host = self.headers.get("Host", "")
-            lan = self.client_address[0].startswith(("192.168.", "10.", "172.", "127.")) and not self.headers.get("X-Forwarded-For") and (host[:1].isdigit() or host.startswith("localhost"))
-            if not lan and given != ACCESS_TOKEN:
+        given = self.given_token(qs)
+        self._given = given if valid_token(given) else ""
+        if auth_required() and path != "/healthz":
+            if not self.is_lan() and not self._given:
                 return self.send_json({"error": "unauthorized"}, 401)
         if path == "/healthz":
             return self.send_json({"ok": True})
@@ -299,11 +398,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "video/MP2T")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
+                    record_traffic(self._given, 0, new_request=True)
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:
                             break
-                        self.wfile.write(chunk)
+                        self.write_counted(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -323,10 +423,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "video/MP2T")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
+                    record_traffic(self._given, 0, new_request=True)
                     while True:
                         chunk = resp.read(65536)
                         if not chunk: break
-                        self.wfile.write(chunk)
+                        self.write_counted(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -344,11 +445,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", resp.headers.get("Content-Type", "video/MP2T"))
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
+                    record_traffic(self._given, 0, new_request=True)
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:
                             break
-                        self.wfile.write(chunk)
+                        self.write_counted(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -366,7 +468,7 @@ class Handler(BaseHTTPRequestHandler):
             host = self.headers.get("Host", "")
             if host and not host[:1].isdigit() and not host.startswith("localhost"):
                 proto = self.headers.get("X-Forwarded-Proto", "https")
-                tk = ("?token=" + ACCESS_TOKEN) if ACCESS_TOKEN else ""
+                tk = ("?token=" + (self._given or ACCESS_TOKEN)) if (self._given or ACCESS_TOKEN) else ""
                 for ch in payload:
                     if STREAM_DOMAIN:
                         direct = []
@@ -406,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
             host = self.headers.get("Host", "127.0.0.1")
             proto = self.headers.get("X-Forwarded-Proto", "https" if not host[:1].isdigit() else "http")
             base = f"{proto}://{host}"
-            tk = f"?token={ACCESS_TOKEN}" if ACCESS_TOKEN and not host[:1].isdigit() else ""
+            tk = f"?token={self._given or ACCESS_TOKEN}" if (self._given or ACCESS_TOKEN) and not host[:1].isdigit() else ""
             lines = [f'#EXTM3U x-tvg-url="{base}/epg.xml{tk}"']
             for ch in state["channels"]:
                 for url in ch["lines"]:
@@ -439,6 +541,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             return self.wfile.write(body)
+        if path == "/api/tokens":
+            if not self.can_manage(qs):
+                return self.send_json({"error": "unauthorized"}, 401)
+            save_stats()
+            toks = [{**t, "stats": stats_for(t["token"])} for t in load_tokens()]
+            known = {stats_key(t["token"]) for t in load_tokens()} | {"local"}
+            others = [{"label": v.get("label", "主/环境 token"), "stats": {
+                           "bytes": v.get("bytes", 0),
+                           "today_bytes": v.get("days", {}).get(
+                               datetime.now(TZ).strftime("%Y-%m-%d"), 0),
+                           "requests": v.get("requests", 0), "last": v.get("last")}}
+                      for k, v in load_stats().items() if k not in known]
+            return self.send_json({"tokens": toks, "env_tokens": len(ENV_TOKENS),
+                                   "local": stats_for(""), "others": others})
         if path == "/api/config":
             cfg = load_config()
             return self.send_json(cfg)
@@ -467,6 +583,27 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b"{}"
+        if u.path in ("/api/tokens", "/api/tokens/delete"):
+            if not self.can_manage(qs):
+                return self.send_json({"error": "unauthorized"}, 401)
+            try:
+                payload = json.loads(raw or b"{}")
+            except Exception:
+                return self.send_json({"error": "bad json"}, 400)
+            with tokens_lock:
+                tokens = load_tokens()
+                if u.path == "/api/tokens":
+                    name = str(payload.get("name", "")).strip()[:40] or "朋友"
+                    token = "iptv-" + secrets.token_hex(10)
+                    tokens.append({"name": name, "token": token,
+                                   "created": datetime.now(TZ).isoformat()})
+                    save_tokens(tokens)
+                    return self.send_json({"ok": True, "name": name, "token": token})
+                target = str(payload.get("token", ""))
+                before = len(tokens)
+                tokens = [t for t in tokens if t["token"] != target]
+                save_tokens(tokens)
+                return self.send_json({"ok": True, "deleted": before - len(tokens)})
         if u.path == "/api/epg/import":
             try:
                 payload = json.loads(raw or b"{}")
@@ -529,6 +666,10 @@ pre{white-space:pre-wrap;color:#aeb9ca;font-size:13px}</style></head><body><div 
 <label>EPG 节目单地址（XMLTV）</label><input id="epg">
 <div style="margin-top:16px"><button onclick="save()">保存并刷新</button>
 <button class="ghost" onclick="refresh()">立即刷新</button></div><pre id="msg"></pre></div>
+<div class="card"><label>访问 Token（分享给朋友，每人一个，删掉即失效）</label>
+<div id="tokens"></div>
+<div style="display:flex;gap:10px;margin-top:12px"><input id="tkname" placeholder="备注，如朋友名字" style="flex:1">
+<button onclick="addToken()">生成 Token</button></div><pre id="tkmsg"></pre></div>
 <div class="card"><label>App 服务端地址</label><pre id="addr"></pre>
 <label>成品订阅</label><pre id="pl"></pre></div></div>
 <script>
@@ -544,7 +685,34 @@ async function save(){const body={source:$('source').value,epg_url:$('epg').valu
 await fetch('/api/config',{method:'POST',body:JSON.stringify(body)});
 $('msg').textContent='已保存，正在刷新…';setTimeout(load,3000);}
 async function refresh(){await fetch('/api/refresh',{method:'POST'});$('msg').textContent='刷新中…';setTimeout(load,3000);}
-load();
+function fmtB(n){n=n||0;if(n>=1073741824)return (n/1073741824).toFixed(2)+' GB';
+if(n>=1048576)return (n/1048576).toFixed(1)+' MB';if(n>=1024)return (n/1024).toFixed(0)+' KB';return n+' B';}
+function statLine(st){if(!st)return '';return '<div style="color:#8b96a8;font-size:13px;margin:-2px 0 10px 100px">总流量 '+
+fmtB(st.bytes)+' · 今日 '+fmtB(st.today_bytes)+' · 请求 '+st.requests+' 次 · 最近 '+
+(st.last?st.last.slice(5,16).replace('T',' '):'未使用')+'</div>';}
+const TK=new URLSearchParams(location.search).get('token')||'';
+const tq=TK?('?token='+encodeURIComponent(TK)):'';
+async function loadTokens(){try{const d=await(await fetch('/api/tokens'+tq)).json();
+$('tokens').innerHTML=(d.tokens||[]).map(t=>
+'<div style="display:flex;gap:10px;align-items:center;margin:8px 0"><b style="min-width:90px">'+
+t.name.replace(/</g,'&lt;')+'</b><code style="flex:1;word-break:break-all">'+t.token+'</code>'+
+'<button class="ghost" onclick="copyTk(\''+t.token+'\')">复制</button>'+
+'<button class="ghost" onclick="delToken(\''+t.token+'\')">删除</button></div>').join('')
+||'<pre>暂无朋友 token，局域网免鉴权，外网用主 token</pre>';
+let extra='局域网流量 '+fmtB(d.local&&d.local.bytes)+'（今日 '+fmtB(d.local&&d.local.today_bytes)+'）';
+(d.others||[]).forEach(o=>{extra+='\n'+o.label+' 总流量 '+fmtB(o.stats.bytes)+' · 今日 '+fmtB(o.stats.today_bytes)+' · 最近 '+(o.stats.last?o.stats.last.slice(5,16).replace('T',' '):'未使用');});
+if(d.env_tokens)extra+='\n另有 '+d.env_tokens+' 个环境变量 token（主 token，不在此删除）';
+extra+='\n注：App 直连 5140 的流不经服务端，统计不到；只统计服务端代理的流量。';
+$('tkmsg').textContent=extra;
+}catch(e){$('tokens').innerHTML='<pre>token 列表加载失败</pre>';}}
+function copyTk(t){navigator.clipboard&&navigator.clipboard.writeText(t);$('tkmsg').textContent='已复制：'+t;}
+async function addToken(){const name=$('tkname').value.trim();
+const d=await(await fetch('/api/tokens'+tq,{method:'POST',body:JSON.stringify({name})})).json();
+$('tkmsg').textContent=d.ok?('已生成 '+d.name+'：'+d.token):'生成失败';$('tkname').value='';loadTokens();}
+async function delToken(t){if(!confirm('删掉后该 token 立即失效，确定？'))return;
+await fetch('/api/tokens/delete'+tq,{method:'POST',body:JSON.stringify({token:t})});
+$('tkmsg').textContent='已删除';loadTokens();}
+load();loadTokens();
 </script></body></html>"""
 
 def scheduler():
@@ -552,7 +720,16 @@ def scheduler():
         refresh()
         time.sleep(REFRESH_HOURS * 3600)
 
+def stats_saver():
+    while True:
+        time.sleep(10)
+        try:
+            save_stats()
+        except Exception:
+            pass
+
 if __name__ == "__main__":
     threading.Thread(target=scheduler, daemon=True).start()
+    threading.Thread(target=stats_saver, daemon=True).start()
     print(f"hongbo-tv server on :{PORT}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
