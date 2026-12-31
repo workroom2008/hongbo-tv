@@ -1,7 +1,7 @@
 # 河北电信 IPTV 抓流与自研客户端完整技术文档
 
 > 记录环境：中国电信（河北），中兴机顶盒 B860AV1.1-T2，主路由中兴 AX5400 Pro，多网口 NAS（飞牛 fnOS）。
-> 成果：346 个电信直播频道组播转 HTTP、节目单 EPG、台标本地库、电信原版回看、自研四端客户端（Web / 安卓手机 / 安卓 TV / Windows）。
+> 成果：电信直播频道组播转 HTTP、原生频道/节目单同步、台标本地库、电信原版回看、OpenWrt 式 DHCP 仿真 + 3DES 自动认证全自动、自研四端客户端（Web / 安卓手机 / 安卓 TV / Windows）。服务端 v1.1.15，324 个频道（已删购物/临时/测试频道）。
 > 说明：本文所有口令、token、MAC、账号、boxid、stbid、会话 cookie 均为 `<占位符>`，必须自己抓包获取；域名用示例 `iptv.example.com`；局域网 IP 用示例 `192.168.1.250`（NAS），按自己网络改。文中电信内网地址段（如 `10.214.x.x`、`192.168.48.x`）是河北电信的实际规律示例，你的线路可能不同，以抓包为准。
 
 ---
@@ -11,11 +11,14 @@
 | 项目 | 值 |
 |---|---|
 | 直播来源 | 河北电信 IPTV 组播 `239.254.x.x`，各频道不同 UDP 端口，RTP/TS，1080i H.264 + MP2 音频，约 8.7 Mbps/路 |
-| 频道数 | 346 个（51zmt 河北电信表 id=15，与抓包逐一对上） |
+| 频道数 | 电信原生表 344 个带组播地址；服务端展示 324 个（删购物6+临时/测试8，余慢直播等真实内容） |
 | 组播转 HTTP | NAS 宿主机 `rtp2httpd`（源码改超时静态编译），监听 `5140`，订阅 `http://192.168.1.250:5140/playlist.m3u?r2h-token=<口令>` |
 | 自研服务端 | Docker 容器，端口 `18082`，频道/EPG/台标/回看 API + Web 播放器 |
 | 回看服务 | NAS 宿主机 `replayd`，端口 `18083`，克隆机顶盒身份拉电信 RTSP 回看转 HTTP TS |
-| EPG | 双外部源合并（579 频道）+ 网桥抄录电信原版节目单优先 |
+| EPG | 电信原生节目单优先（152/344 频道有单，5天约23536条）+ 双外部源合并补缺 + 网桥抄录 |
+| 全自动仿真 | DHCP仿真(MAC克隆+option60/12)+3DES自动认证+保活失效重登+原生同步，盒子关机常驻 |
+| 多token/流量 | 管理后台生成朋友token，局域网/外网双地址分享，按token统计流量（含局域网桶） |
+| 管理后台 | 账号密码登录、系统状态、流量图、频道禁用、日志、手动刷新 |
 | 台标 | 下载到 NAS 本地 `data/logos/`，不再依赖外链 |
 | 客户端 | Web、安卓手机（minSdk 26）、安卓 TV（minSdk 23 兼容安卓 6.0）、Windows portable |
 | 机顶盒 | 平时关机即可，直播不依赖盒子开机；回看靠 NAS 克隆身份 |
@@ -40,7 +43,7 @@
                           ┌──────────┴──────────┐
                      上网口                  IPTV 口（单独一根线）
                           │                      │
-                       主路由 WAN           主路由 LAN 口（绑机顶盒）
+                       主路由 WAN           光猫 IPTV 口直连 NAS 网桥
                           │                      │
                     家庭局域网 192.168.1.0/24     │
                           │              ┌───────┴────────┐
@@ -357,7 +360,38 @@ ip route add 192.168.27.0/24 via <IPTV网关> dev stb0 table 100   # RTSP 所在
 8. RTSP DESCRIBE → SETUP → PLAY 拉流
 ```
 
-当前实现用的是**抓包得到的会话 cookie**（存 NAS `replay-config.json`，权限 600）直接调 VSP 接口，跳过 2–5 步。风险：cookie 过期时间未知，过期回看会失效。补全方向：把 authLoginHWCTC 全流程模拟实现（需要抓一次完整开机认证报文，含加密字段的算法逆向），或 cookie 失效时让盒子开机重抓。复刻时先接受这个风险，把失效检测和提示做好（回看接口报错要明示，不要黑屏转圈）。
+### 5.7 OpenWrt 式 DHCP 仿真（全自动地基）
+
+参考 OpenWrt IPTV 插件做法，NAS 克隆接口自己发 DHCP，像真盒子一样拿地址：
+
+- 克隆接口 MAC = 机顶盒 MAC（存 NAS 600 文件）；
+- DHCP Discover/Request 带 option60 Vendor Class = `HEITV`、option12 Hostname = `<STBID>`、client-id 与盒子一致；
+- systemd timer `hongbo-dhcp-emulate.timer`：开机 + 每 12 小时自动续租；
+- 拿到新 IP/网关后自动更新克隆接口、策略路由、认证/回看脚本配置并重启 replayd。实测租约在不同网段间切换（网关/后台地址随之变化）都能自动同步——这是早期 auto-login 报 No route to host 的根因：克隆还用旧网段地址。
+- 注意：真盒子与克隆同 MAC/IP 不能同时开，盒子关机、克隆接管。
+
+### 5.8 3DES 自动认证 + 保活重登
+
+IPTV 业务密码（不是宽带密码，两者不同；业务密码在盒子 IPTV 设置里掩码显示，可打 10000/找运维查询或重置，重置后盒子设置也要改）存 NAS `iptv-auth.json`（600，不进仓库）。
+
+Authenticator 算法（公开资料 + 样本验证一致）：
+
+```
+明文 = 随机8位 + "$" + EncryptToken + "$" + UserID + "$" + STBID + "$" + IP + "$" + MAC + "$$CTC"
+密钥 = IPTV业务密码右补 ASCII '0' 到 24 字节
+密文 = 3DES-ECB + PKCS7，大写十六进制
+```
+
+auto-login 流程：EDS 取 AuthenticationURL → authLoginHWCTC 取 EncryptToken → 本地算 Authenticator → ValidAuthenticationHWCTC → 更新会话 cookie/UserToken 落 `replay-config.json`（600）。保活 timer 每 10 分钟查会话，失效自动重登并重启 replayd。至此开机自认证、失效自重登，不用再开盒子抓包。
+
+### 5.9 原生频道/节目单同步
+
+克隆会话可直接调电信后台原生接口，不再靠外部表猜：
+
+- `getchannellistHWCTC`：原生频道表 344 个，全部带组播地址，与现表完全一致；
+- `QueryPlaybillList`：批量上限 20 频道/次，可拉 -3 天到 +7 天；原生有节目单 152/344 频道（县级/慢直播电信本身没单），5 天约 23536 条；
+- `native-sync.py` + `hongbo-native-sync.timer`（每天 04:30 + 开机10分钟）：拉原生频道表落盘、回看映射更新为原生 344、节目单推服务端 `/api/epg/import`（电信优先于外部）、组播地址变化自动改 iptv.m3u 并重启 rtp2httpd、会话失效自动重登重试；
+- 外部 EPG 保留补缺，51zmt 组播表降为兜底。原则：有原生的用原生，没有的用外部。
 
 
 ---
@@ -470,7 +504,7 @@ systemd `hongbo-epg-sniffer.service` 开机自启，需 root 抓包。
 
 - 来源：M3U tvg-logo、EPG channel icon、台标库模板按频道名拼 URL，多源逐个试；
 - 落盘 `data/logos/<频道id>.png`，服务端 `/logo/<id>` 出图，客户端只连服务端；
-- 实测第一批 112 个、补多源后 128 个；地方台/超高清变体缺图较多，补法：去「超/4K/高清」后缀复用基础台标、多模板尝试、实在没有生成文字台标 PNG 兜底；
+- 实测补齐 338/338：原有147 + 下载1 + 复用3 + 文字生成187（深蓝底金字，多为县级/慢直播）；服务端 /logo 改本地直出不外拉，缺图返回文字 SVG 占位，毫秒级响应。安卓端专用8线程池+内存/磁盘缓存+预取全部台标，避免旧版共享线程池被慢台标堵死只剩 CCTV；
 - 台标多为白字透明底，**UI 里台标框必须深色底**，否则白 logo 看不见（实测被吐槽过）。
 
 ---
@@ -513,6 +547,28 @@ Python 标准库 `ThreadingHTTPServer`，无第三方依赖，Docker 化，镜�
 
 ---
 
+### 8.4 多 token 与流量统计
+
+- 管理后台生成朋友 token（`iptv-` + 随机十六进制，带备注），删除立即失效；只存 token 哈希；
+- 分享地址同时给局域网 + 外网两套（Web/订阅/App 地址，带复制按钮）；
+- 流量按 token 统计 `/stream`、`/proxy`、`/replay` 字节/请求/最近活跃/每日31天，局域网计入 local 桶；直连 5140 的流量不经服务端、不计数，管理页明示。
+
+### 8.5 管理后台
+
+- 账号密码登录（环境变量配置，HttpOnly 会话 cookie，24h 过期，可登出）；未配则局域网兼容免登录；
+- 系统状态：版本/运行时长/频道数/禁用数/分组/EPG覆盖/当前节目覆盖/本地台标数/回看健康/最近更新；
+- 流量总览：今日/累计/局域网/近7天图；频道搜索+禁用/启用（落盘，禁用后全端隐藏）；手动刷新；最近200行日志；配置脱敏展示；节目单地址优先展示自家 `/epg.xml`（局域网+外网），外部源只是高级设置里的数据源。
+
+### 8.6 自动化定时器一览
+
+| 定时器 | 周期 | 作用 |
+|---|---|---|
+| hongbo-dhcp-emulate.timer | 开机+每12h | DHCP仿真拿IP/网关，同步克隆与认证 |
+| hongbo-session-keepalive.timer | 每10分钟 | 查会话，失效自动重登+重启replayd |
+| hongbo-native-sync.timer | 每天04:30+开机10分钟 | 原生频道/节目单同步，组播变化自动改表 |
+| hongbo-mcast-update.timer | 每天 | 组播地址对照，旧址无流新址有流才改，防误改 |
+| 服务端刷新 | 每6h | 频道/EPG/台标刷新落盘缓存 |
+
 ## 9. 客户端四端
 
 统一名字与图标（蓝底电视 + 金色播放三角），功能对齐：频道列表（分组+台标+当前节目+进度）、底部时间轴节目单（过去节目带回看标、点击回放、一键回直播）、信息栏（频道/节目/进度/码率/编码/直播-回看标识）、收藏、搜索、最近观看、多线路自动切换、断线重连、状态明示（缓冲/失败原因，不黑屏）。
@@ -520,9 +576,9 @@ Python 标准库 `ThreadingHTTPServer`，无第三方依赖，Docker 化，镜�
 | 端 | 技术 | 要点 |
 |---|---|---|
 | Web | 原生 JS + mpegts.js | 18082 直接出页面；时间轴节目块按时长比例、播放头、昨天/今天/明天 |
-| 安卓手机 | Java View + Media3 ExoPlayer，minSdk 26 | 触摸控制层、滑动换台/音量/亮度、画中画、悬浮「节目单·回看」按钮 |
-| 安卓 TV | 同代码，minSdk 23（安卓 6.0）、armeabi-v7a 兼容 | 遥控全程操作、大字、焦点框极醒目 |
-| Windows | Electron + mpegts.js/hls.js，portable exe | 键盘操作、窗口记忆、单实例、自定义图标 |
+| 安卓手机 | Java View + Media3 ExoPlayer，minSdk 26，v1.1.6 | 触摸控制层、滑动换台/音量/亮度、画中画、悬浮按钮半透明自动隐藏、台标缓存预取、外网超时30s重试 |
+| 安卓 TV | 同代码，minSdk 23（安卓 6.0）、armeabi-v7a，v1.1.6 | 遥控全程操作、大字、焦点框极醒目；注意 API24+ 方法（如 List.sort）安卓6会崩，须用 Collections.sort 并全量审计 |
+| Windows | Electron + mpegts.js/hls.js，portable exe v1.1.2 约65MB | 键盘操作、窗口记忆、单实例、自定义图标、真实码率/分辨率/帧率、4K HEVC硬解、控制栏3秒自动隐藏、分类全展开带计数 |
 
 遥控/键盘键位（学 mytv-android / TVBox / TiviMate）：
 
@@ -561,7 +617,14 @@ F 全屏    空格 暂停    M 静音（Windows/Web）
 | 51zmt 不可达 | 整晚超时过。频道表/EPG 都落盘，别现拉 |
 | 服务重启频道空 | 启动刷新期间列表为空一两分钟。先加载落盘状态再后台刷新 |
 | 高并发扫组播 | 打崩老设备/触发限制。单路小批量、等够延迟 |
-| cookie 过期 | 回看会话 cookie 期限未知。失效明示报错，补 authLogin 全流程或重抓 |
+| cookie 过期 | 已用业务密码 3DES 自动认证+保活重登解决，不用重抓 |
+| DHCP换网段 | 盒子租约换网段后克隆旧地址网关ARP失败、直播通认证不通。DHCP仿真自动同步新IP/网关/后台 |
+| 宽带密码≠业务密码 | 宽带密码解不开 Authenticator。业务密码找运维/10000查询重置 |
+| 路由器IPTV功能 | 光猫IPTV口直连NAS时路由器IPTV绑定不生效；路由器口不够分盒子+NAS+主网，最终光猫直连NAS网桥、盒子串NAS关机、路由器IPTV关 |
+| 安卓6崩溃 | List.sort 是 API24+，TV安卓6遍历最近/收藏崩。Collections.sort + API审计 |
+| 台标只剩CCTV | 本地只有部分台标、其余现拉外链慢，共享线程池被堵。台标全落本地+专用池+缓存预取 |
+| 4K播不了 | 4K频道多为HEVC，需硬件解码；服务端标 codec=hevc，Web/Windows失败明示中文提示不黑屏 |
+| 分类截断 | 横向滚动藏滚动条后组够不着。分类换行全展开带计数 |
 
 ---
 
@@ -588,7 +651,7 @@ F 全屏    空格 暂停    M 静音（Windows/Web）
 8. **服务端**：Docker 起 18082，填 5140 订阅，EPG 双源合并、台标落本地、输出 `/epg.xml` 回填 5140 M3U。
 9. **克隆身份**：veth 克隆 MAC/IP 进网桥，策略路由避 Docker 冲突，验证后台/RTSP 端口通；决定盒子关机还是按需启停。
 10. **回看**：抓一次盒子回看全过程，写 replayd（接口链+RTSP interleaved 拉 TS），18082 代理，5140 M3U 补 catchup。
-11. **抄录 EPG**（可选）：sniffer 抄电信原版节目单，优先于外部源。
+11. **全自动仿真**：DHCP仿真(option60/MAC克隆)+业务密码3DES自动认证+保活重登+原生频道/节目单同步定时器，盒子关机克隆接管；sniffer 抄录作补充。
 12. **客户端**：先 Web 验证全链路，再安卓手机/TV、Windows；焦点框、回看入口、状态明示从第一版就做对。
 13. **验收矩阵**：局域网/外网 × 直播/回看/节目单/台标 × 四端，逐项打勾；无口令访问被拒；重启 NAS 后全部服务自恢复。
 
@@ -607,6 +670,11 @@ F 全屏    空格 暂停    M 静音（Windows/Web）
 | `/opt/hongbo-tv/telecom_channels.json` | 电信频道映射 267 |
 | `/opt/hongbo-tv/stb-mac.txt`（600） | 机顶盒 MAC（自己抓） |
 | `hongbo-epg-sniffer.service` | 网桥抄录节目单 |
+| `/opt/hongbo-tv/iptv-auth.json`（600） | IPTV业务密码（自己获取） |
+| `/opt/hongbo-tv/auto-login.py` + keepalive timer | 3DES自动认证、失效重登 |
+| `hongbo-dhcp-emulate.timer` | OpenWrt式DHCP仿真 |
+| `/opt/hongbo-tv/native-sync.py` + native-sync timer | 原生频道/节目单同步 |
+| `hongbo-mcast-update.timer` | 组播地址自动更新 |
 | Docker 容器 :18082 | 服务端（频道/EPG/台标/Web/回看代理），数据目录含 config/state/epg-cache/telecom-epg/logos |
 
 ---
