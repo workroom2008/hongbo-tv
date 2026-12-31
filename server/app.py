@@ -17,6 +17,7 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
 LOGO_DIR = os.path.join(DATA_DIR, "logos")
 EPG_CACHE = os.path.join(DATA_DIR, "epg-cache.json")
+TELECOM_EPG = os.path.join(DATA_DIR, "telecom-epg.json")
 os.makedirs(LOGO_DIR, exist_ok=True)
 
 state_lock = threading.Lock()
@@ -186,6 +187,17 @@ def refresh():
                 epg_status = f"error {errors}"
         else:
             epg_status = f"error {errors}"
+    # 电信原版节目单（网桥抄录）优先于外部 EPG
+    if os.path.exists(TELECOM_EPG):
+        try:
+            telecom = json.load(open(TELECOM_EPG, encoding="utf-8"))
+            for name, progs in telecom.items():
+                norm = normalize_name(name)
+                if progs:
+                    epg[norm] = progs
+            epg_status += f" + telecom {len(telecom)} channels"
+        except Exception:
+            pass
     channels = [merged[n] for n in order]
     for ch in channels:
         if not ch["logo"] and ch["name"] in epg_logos:
@@ -319,6 +331,28 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b"{}"
+        if u.path == "/api/epg/import":
+            try:
+                payload = json.loads(raw or b"{}")
+                incoming = payload.get("epg", {})
+                current = {}
+                if os.path.exists(TELECOM_EPG):
+                    current = json.load(open(TELECOM_EPG, encoding="utf-8"))
+                for name, progs in incoming.items():
+                    by_start = {p["start"]: p for p in current.get(name, [])}
+                    for p in progs:
+                        by_start[p["start"]] = p
+                    # 只保留最近 10 天
+                    cutoff = (datetime.now(TZ) - timedelta(days=10)).isoformat()
+                    current[name] = sorted(
+                        [p for p in by_start.values() if p["start"] >= cutoff],
+                        key=lambda x: x["start"])
+                json.dump(current, open(TELECOM_EPG, "w", encoding="utf-8"),
+                          ensure_ascii=False)
+                threading.Thread(target=refresh, daemon=True).start()
+                return self.send_json({"ok": True, "telecom_channels": len(current)})
+            except Exception as e:
+                return self.send_json({"error": str(e)[:120]}, 400)
         if u.path == "/api/refresh":
             threading.Thread(target=refresh, daemon=True).start()
             return self.send_json({"ok": True, "refreshing": True})
