@@ -130,9 +130,10 @@ def load_config():
 def save_config(cfg):
     json.dump(cfg, open(CONFIG_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler())  # 认 HTTP(S)_PROXY 环境变量，NAS 直连外网不通必须走代理
 def fetch(url, timeout=20):
     req = urllib.request.Request(url, headers={"User-Agent": "HongboTV/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _opener.open(req, timeout=timeout) as r:
         data = r.read()
     if url.endswith(".gz") or data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
@@ -144,6 +145,15 @@ CCTV_NAMES = {1:"CCTV-1 综合",2:"CCTV-2 财经",3:"CCTV-3 综艺",4:"CCTV-4 �
  16:"CCTV-16 奥林匹克",17:"CCTV-17 农业农村"}
 HEBEI_KEYS = ["河北","石家庄","唐山","秦皇岛","邯郸","邢台","保定","张家口","承德","沧州","廊坊","衡水"]
 JUNK = ["支持作者","公众号","微信","扫码","打赏"]
+SHOPPING = ["购物","商城","导购"]  # 老板要求删购物频道：三佳/中视/优/央广/好享/家有购物
+USELESS = ["临时","测试"]  # 临时直播2-5、4K测试1-3；慢直播/直播室/九屏是真实内容保留
+def is_shopping(name):
+    return any(k in name for k in SHOPPING) or any(k in name for k in USELESS) or name.lower() == "4k直播"
+def codec_of(name):
+    # 4K/超高清频道为 HEVC(H.265)，浏览器/Electron 多数不能软解，标记给客户端提示
+    if re.search(r"4K|超高清", name, re.I) or name.endswith("超"):
+        return "hevc"
+    return "h264"
 
 def normalize_name(name):
     n = name.strip()
@@ -168,7 +178,7 @@ def group_of(name, raw_group=""):
     if any(k in name for k in ["香港","澳门","台湾","凤凰","TVB","翡翠","明珠"]):
         return "港澳台"
     if raw_group:
-        return raw_group
+        return "地方及其他" if raw_group in ("其他频道", "其它频道", "其他") else raw_group
     return "地方及其他"
 
 def parse_m3u(text):
@@ -240,13 +250,13 @@ def refresh():
         sources_status.append({"url": url, "channels": len(chans), "error": err})
         for c in chans:
             raw_name = c.get("tvg-name") or c["name"]
-            if any(j in raw_name for j in JUNK):
+            if any(j in raw_name for j in JUNK) or is_shopping(raw_name):
                 continue
             name = normalize_name(raw_name)
             if name not in merged:
                 merged[name] = {"id": hashlib.md5(name.encode()).hexdigest()[:12], "name": name,
                                 "group": group_of(name, c.get("group-title", "")),
-                                "logo": c.get("tvg-logo", ""), "lines": []}
+                                "logo": c.get("tvg-logo", ""), "lines": [], "codec": codec_of(name)}
                 order.append(name)
             if c["url"] not in merged[name]["lines"]:
                 merged[name]["lines"].append(c["url"])
@@ -300,13 +310,18 @@ def refresh():
         path = os.path.join(LOGO_DIR, ch["id"] + ".png")
         if os.path.exists(path) and os.path.getsize(path) > 500:
             return
-        short = re.sub(r"\s.*$", "", ch["name"]).replace("-", "")
-        candidates = [ch["logo_src"],
-                      f"https://www.xn--rgv465a.top/tvlogo/{urllib.parse.quote(short)}.png",
-                      f"https://live.fanmingming.com/tv/{urllib.parse.quote(ch['name'].split()[0])}.png"]
-        for url in candidates:
+        variants = []
+        for pat in (r"超高清$", r"超$", r"4K.*$", r"高清$", r"HD$", r"\s.*$"):
+            variants.append(re.sub(pat, "", ch["name"]))
+        variants.append(re.sub(r"\s.*$", "", ch["name"]).replace("-", ""))
+        candidates = [ch["logo_src"]]
+        for vn in dict.fromkeys(v for v in variants if v):
+            q = urllib.parse.quote(vn)
+            candidates += [f"https://live.fanmingming.com/tv/{q}.png",
+                           f"https://www.xn--rgv465a.top/tvlogo/{q}.png"]
+        for url in dict.fromkeys(candidates):
             try:
-                data = fetch(url, timeout=10)
+                data = fetch(url, timeout=6)
                 if len(data) > 500 and (data[:4] == b"\x89PNG" or data[:2] == b"\xff\xd8"):
                     open(path, "wb").write(data)
                     return
@@ -576,14 +591,19 @@ class Handler(BaseHTTPRequestHandler):
         if not ch:
             return self.send_json({"error": "no logo"}, 404)
         cache = os.path.join(LOGO_DIR, cid + ".png")
-        if not os.path.exists(cache):
-            try:
-                data = fetch(ch.get("logo_src", ""), timeout=10)
-                if len(data) <= 500:
-                    return self.send_json({"error": "no logo"}, 404)
-                open(cache, "wb").write(data)
-            except Exception:
-                return self.send_json({"error": "no logo"}, 404)
+        if not os.path.exists(cache) or os.path.getsize(cache) <= 500:
+            # 只读本地秒回，不再现抓外部（超时堵死）；缺图给文字台标占位，刷新时后台补抓落本地
+            import xml.sax.saxutils as xu
+            name = xu.escape(ch["name"])
+            svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180">'
+                   f'<rect width="320" height="180" rx="18" fill="#16233f"/>'
+                   f'<text x="160" y="100" font-size="30" fill="#f5c542" text-anchor="middle" '
+                   f'font-family="sans-serif">{name}</text></svg>').encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            return self.wfile.write(svg)
         body = open(cache, "rb").read()
         self.send_response(200)
         self.send_header("Content-Type", "image/png")

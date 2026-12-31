@@ -287,7 +287,8 @@ function onPlayError(reason,mySeq){
   setTimeout(()=>{if(mySeq===seq){errHandling=false;startStream(mySeq)}},900);
  }else{
   destroyPlayer();
-  showState("播放失败："+reason+"。可点重新播放，或换个频道试试",{retry:true});
+  const hevc=cur&&(cur.codec==="hevc"||/4K|超高清/.test(cur.name)||cur.name.endsWith("超"));
+  showState(hevc?"4K HEVC 需硬件解码，浏览器播不了，电视/手机 App 可播":"播放失败："+reason+"。可点重新播放，或换个频道试试",{retry:true});
   $("retryBtn").textContent="重新播放";
   $("retryBtn").onclick=()=>{if(cur)play(cur)};
  }
