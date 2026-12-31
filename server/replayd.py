@@ -4,7 +4,7 @@ GET /replay?channel=<电信频道名>&start=<epoch毫秒>  -> TS 流
 GET /healthz
 凭据配置 /opt/hongbo-tv/replay-config.json（600），频道映射 /opt/hongbo-tv/telecom_channels.json
 """
-import json, http.client, urllib.parse, socket, time
+import json, http.client, urllib.parse, socket, time, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CFG = json.load(open("/opt/hongbo-tv/replay-config.json"))
@@ -126,10 +126,15 @@ class H(BaseHTTPRequestHandler):
             body = json.dumps({"ok": True, "channels": len(CHANS)}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
             return self.wfile.write(body)
-        if u.path == "/replay":
+        if u.path == "/replay" or u.path.startswith("/replay/"):
             try:
-                channel = qs.get("channel", [""])[0]
+                channel = qs.get("channel", [""])[0] or urllib.parse.unquote(u.path[len("/replay/"):])
                 start = int(qs.get("start", ["0"])[0])
+                if not start and qs.get("playseek"):
+                    # playseek=yyyyMMddHHmmss-yyyyMMddHHmmss（本地时间，5140 播放器 catchup）
+                    ps = qs["playseek"][0].split("-")[0]
+                    dt = datetime.datetime.strptime(ps, "%Y%m%d%H%M%S")
+                    start = int(dt.timestamp() * 1000)
                 url, prog = play_url(channel, start)
                 self.send_response(200)
                 self.send_header("Content-Type", "video/MP2T")
