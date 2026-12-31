@@ -94,7 +94,7 @@ function play(c){
  render(); if($("tab-epg").classList.contains("on"))loadEpg();
  const v=$("v"); msg("正在加载 "+c.name+" …");
  if(player){player.destroy();player=null}
- const url=q("/proxy?url="+encodeURIComponent(c.lines[0]));
+ const url=c.lines[0].includes("/stream/")?c.lines[0]:q("/proxy?url="+encodeURIComponent(c.lines[0]));
  if(window.mpegts&&mpegts.isSupported()){
    player=mpegts.createPlayer({type:"mpegts",isLive:true,url},{enableStashBuffer:false,liveBufferLatencyChasing:true});
    player.attachMediaElement(v); player.load();
