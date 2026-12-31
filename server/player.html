@@ -375,6 +375,14 @@ async function togglePip(){
 
 /* ---------- 节目单 ---------- */
 function fmtDate(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")}
+function playReplay(startMs){if(!cur)return;seq++;const mySeq=seq;destroyPlayer();showState("回看加载中…",{spin:true});
+ const url=q("/replay?channel="+encodeURIComponent(cur.name)+"&start="+startMs);
+ if(window.mpegts&&mpegts.isSupported()){
+  player=mpegts.createPlayer({type:"mpegts",isLive:false,url},{enableStashBuffer:true,stashInitialSize:512*1024});
+  player.on(mpegts.Events.ERROR,(t,d)=>{if(mySeq===seq)showState("回看播放失败："+errReason(t,d),{retry:true})});
+  player.attachMediaElement(v);player.load();tryPlay(mySeq);
+ }else{v.src=url;tryPlay(mySeq)}
+ toast(cur.name+" · 回看");}
 async function loadEpg(){
  if(!cur)return;
  const ds=fmtDate(epgDate); $("ddate").textContent=ds;
@@ -386,7 +394,7 @@ async function loadEpg(){
   $("list").innerHTML=(d.programs&&d.programs.length)?d.programs.map(p=>{
     const st=new Date(p.start),en=p.stop?new Date(p.stop):null;
     const live=st<=now&&(!en||en>now);
-    return `<div class="epg-item ${live?"live":en&&en<now?"past":""}"><span class="t">${esc(String(p.start).slice(11,16))}</span><span>${esc(p.title)}${live?" · 直播中":""}</span></div>`}).join("")
+    return `<div class="epg-item ${live?"live":en&&en<now?"past":""}" ${en&&en<now?`onclick="playReplay(${new Date(p.start).getTime()})" style="cursor:pointer" title="点击回看"`:""}><span class="t">${esc(String(p.start).slice(11,16))}</span><span>${esc(p.title)}${live?" · 直播中":en&&en<now?" · 回看":""}</span></div>`}).join("")
    :'<div class="empty">此频道暂无节目单</div>';
  }catch(e){$("list").innerHTML='<div class="empty">节目单加载失败：'+esc(e.message)+'</div>'}
 }

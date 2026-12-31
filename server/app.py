@@ -312,6 +312,27 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             return
+        if path == "/replay":
+            channel = qs.get("channel", [""])[0]
+            start = qs.get("start", ["0"])[0]
+            target = os.environ.get("REPLAYD", "http://192.168.1.250:18083") + "/replay?channel=" + urllib.parse.quote(channel) + "&start=" + start
+            try:
+                req = urllib.request.Request(target, headers={"User-Agent": "hongbo-tv"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/MP2T")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk: break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                try: self.send_json({"error": str(e)}, 502)
+                except Exception: pass
+            return
         if path == "/proxy":
             target = qs.get("url", [""])[0]
             if not target.startswith(("http://", "https://")):
