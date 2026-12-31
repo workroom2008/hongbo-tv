@@ -16,7 +16,7 @@ ENV_TOKENS = {t.strip() for t in (ACCESS_TOKEN + "," + os.environ.get("ACCESS_TO
 STREAM_DOMAIN = os.environ.get("STREAM_DOMAIN", "")
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").rstrip("/")
 LAN_BASE = os.environ.get("LAN_BASE", "").rstrip("/")
-VERSION = "1.1.15"
+VERSION = "1.1.20"
 # 管理登录：账号密码只从环境变量读（NAS compose 填），不写进代码；未设置时局域网免登录兼容旧版
 ADMIN_USER = os.environ.get("ADMIN_USER", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
@@ -421,15 +421,26 @@ def now_next(name):
             progress = round((now - s) / (e - s), 3)
     return cur, nxt, progress
 
+def is_4k(ch):
+    return bool(re.search(r"4K", ch["name"], re.I))
+
 def channels_payload():
-    out = []
+    # 收藏是各客户端本地的，老板要所有 4K 频道一处看全：服务端加「4K」分组。
+    # 4K 频道同时出现在原组和 4K 组（同 id 同线路的副本条目），
+    # 这样 Web/Windows/安卓现有客户端不用升级、按 group 分组就能看到 4K 组；
+    # groups 字段给新版客户端识别多分组用。
+    out, four_k = [], []
     disabled = load_disabled()
     for ch in state["channels"]:
         if ch["id"] in disabled:
             continue
         cur, nxt, progress = now_next(ch["name"])
-        out.append({**ch, "now": cur, "next": nxt, "progress": progress})
-    return out
+        groups = [ch["group"]] + (["4K"] if is_4k(ch) else [])
+        item = {**ch, "groups": groups, "now": cur, "next": nxt, "progress": progress}
+        out.append(item)
+        if is_4k(ch):
+            four_k.append({**item, "group": "4K"})
+    return out + four_k
 
 def share_bases(handler):
     host = handler.headers.get("Host", "")
@@ -633,6 +644,10 @@ class Handler(BaseHTTPRequestHandler):
                 for url in ch["lines"]:
                     lines.append(f'#EXTINF:-1 tvg-id="{ch["name"]}" tvg-name="{ch["name"]}" '
                                  f'tvg-logo="{base}{ch["logo"]}{tk}" group-title="{ch["group"]}",{ch["name"]}')
+                    lines.append(f"{base}/stream/{ch['id']}{tk}")
+                if is_4k(ch):  # 订阅表同样给 4K 频道一个「4K」分组条目
+                    lines.append(f'#EXTINF:-1 tvg-id="{ch["name"]}" tvg-name="{ch["name"]}" '
+                                 f'tvg-logo="{base}{ch["logo"]}{tk}" group-title="4K",{ch["name"]}')
                     lines.append(f"{base}/stream/{ch['id']}{tk}")
             body = ("\n".join(lines) + "\n").encode()
             self.send_response(200)
@@ -876,7 +891,8 @@ def admin_overview(handler):
         "version": VERSION, "uptime_sec": up,
         "uptime": f"{up//86400}天{up%86400//3600}小时{up%3600//60}分",
         "channels": len(chans), "disabled": len(disabled),
-        "groups": dict(collections.Counter(c["group"] for c in chans)),
+        "groups": {**dict(collections.Counter(c["group"] for c in chans)),
+                   "4K": sum(1 for c in chans if is_4k(c) and c["id"] not in disabled)},
         "epg_channels": len(state["epg"]), "epg_coverage": epg_cov,
         "now_coverage": now_cov, "logos": logos,
         "updated_at": state["updated_at"], "refreshing": state["refreshing"],

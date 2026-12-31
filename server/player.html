@@ -205,9 +205,9 @@ async function load(){
  try{
   const r=await fetch(q("/api/channels")); if(!r.ok)throw new Error(r.status==401?"口令不对或未带口令":"HTTP "+r.status);
   const d=await r.json(); channels=d.channels||[];
-  $("count").textContent=channels.length+" 个频道";
-  const extra=[...new Set(channels.map(c=>c.group))].filter(g=>g&&!["全部","收藏","最近"].includes(g));
-  const gs=["全部","收藏","最近",...extra];
+  $("count").textContent=new Set(channels.map(c=>c.id)).size+" 个频道";
+  const extra=[...new Set(channels.map(c=>c.group))].filter(g=>g&&!["全部","收藏","最近","4K"].includes(g));
+  const gs=["全部","收藏","最近",...(channels.some(c=>c.group==="4K")?["4K"]:[]),...extra];
   $("groups").innerHTML=gs.map(g=>`<button data-g="${esc(g)}" class="${g===group?"on":""}">${esc(g)}</button>`).join("");
   document.querySelectorAll("#groups button").forEach(b=>b.onclick=()=>{group=b.dataset.g;render();b.blur()});
   render();
@@ -220,8 +220,8 @@ function visibleList(){
  const kw=$("search").value.trim();
  let list;
  if(group==="最近")list=recent.map(n=>channels.find(c=>c.name===n)).filter(Boolean);
- else if(group==="收藏")list=channels.filter(c=>favs.has(c.name));
- else if(group==="全部")list=channels.slice();
+ else if(group==="收藏")list=channels.filter(c=>c.group!=="4K"&&favs.has(c.name));
+ else if(group==="全部")list=channels.filter(c=>c.group!=="4K");
  else list=channels.filter(c=>c.group===group);
  if(kw)list=list.filter(c=>c.name.includes(kw));
  return list;
